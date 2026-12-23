@@ -1,0 +1,76 @@
+# TaskList: Entity SQL Viewer
+
+Status: [x] done, [ ] pending. This is the only task record (never put tasks or changelogs in README.md). One release: tasks are grouped by functional area in build order, with no phases.
+
+## How to work this list
+- Read `docs/PRD.md`, `docs/ARCHITECTURE.md` and the one task you are given. Do exactly that task; tick it `[x]` when "Done when" is met.
+- Respect "Depends on". After each task update `docs/` and README (setup and usage only).
+- Agent: a Rust specialist (backend-rust or closest); if none exists, ask before improvising.
+- Temp files, logs and screenshots go to `F:\TrashCache` only. No credentials in git; use placeholders from `docs/LOCAL_SETUP.md`.
+- UI follows `docs/PRD.md` section 7 and the screenshots in `docs/ui-reference/`.
+- Ecosystem rules: `D:\persional\Entity\CLAUDE.md`. Docs are committed in the root repo, code in the project repo.
+
+## Foundation
+1. [x] Planning docs, UI reference screenshots. **Done when:** README, `docs/` and `docs/ui-reference/` exist.
+2. [ ] Toolchain: install rustup + MSVC Build Tools (+ aarch64 target); confirm which gpui and gpui-component git revisions Rusty Files uses, pin them and record in `docs/ARCHITECTURE.md`. **Done when:** `cargo --version` works and pins are recorded. **Depends on:** 1.
+3. [ ] Scaffold workspace (`core`, `drivers`, `drivers-extra`, `app`), MIT `LICENSE`, release profile, rustfmt/clippy config, `.gitignore`. **Done when:** `cargo build` succeeds. **Depends on:** 2.
+4. [ ] `docker/compose.yml` with the test instances from `docs/LOCAL_SETUP.md` and a start/stop script. **Done when:** `docker compose up` brings up all listed images. **Depends on:** 3.
+5. [ ] Sample schema fixtures per engine family (keys, FKs, composite keys, self reference, views, routines, 100k rows) and a loader script. **Done when:** loaded into local and docker servers and a SQLite and DuckDB file. **Depends on:** 4.
+6. [ ] Confirm SQL Server TCP port on this PC (OQ1) and enable TCP if needed; record in `docs/LOCAL_SETUP.md`. **Depends on:** 1.
+
+## Core
+7. [ ] `core` models: `Engine`, `Dialect`, `Capabilities`, `ConnectionProfile` (Host/File/Http/Odbc), `Catalog`, `Table`, `Column`, `Index`, `ForeignKey`, `Value`, `DbError`, `SchemaChange`. **Done when:** unit tests pass. **Depends on:** 3.
+8. [ ] `Driver` trait and the conformance suite skeleton (runs per engine against the features its Capabilities claim). **Depends on:** 7.
+9. [ ] DDL rendering per dialect (`SchemaChange` to SQL) with golden-file tests for every engine family. **Depends on:** 7.
+10. [ ] Import/export engine: CSV, TSV, JSON, SQL INSERT, optional XLSX, dump/restore script runner. **Depends on:** 8.
+
+## Drivers (one task per engine or family)
+11. [ ] MySQL family driver (`sqlx` mysql): connect, catalog, streamed query, execute, cancel, DDL fetch; flavour detection for MySQL, MariaDB, Percona, TiDB, Aurora/RDS. **Depends on:** 8, 5.
+12. [ ] PostgreSQL family driver (`sqlx` postgres): same surface; flavour detection for PostgreSQL, CockroachDB, YugabyteDB, Aurora/RDS PG, Redshift (catalog fallbacks). **Depends on:** 8, 5.
+13. [ ] SQL Server / Azure SQL driver (`tiberius`). **Depends on:** 8, 5, 6.
+14. [ ] SQLite driver (`sqlx` sqlite): file open/create/read-only, PRAGMA support, rebuild-based ALTER. **Depends on:** 8, 5.
+15. [ ] DuckDB driver (`duckdb`, in `drivers-extra`): file and in-memory, Parquet/CSV as tables. **Depends on:** 8, 5.
+16. [ ] Oracle driver (`oracle` crate, `spawn_blocking`; Instant Client error path); spike sibyl if the crate blocks. **Done when:** the "Oracle client folder" setting is passed to `InitParams::oracle_client_lib_dir`; empty falls back to the exe folder then PATH; a failed `oci.dll` load shows a clear message with the Instant Client download link and the rest of the app keeps working. **Depends on:** 8, 5.
+17. [ ] ClickHouse driver (HTTP, JSONCompact streaming; `clickhouse` crate for bulk insert). **Depends on:** 8, 5.
+18. [ ] Snowflake driver (SQL REST API v2: key-pair JWT, OAuth/PAT; async statement polling and result partitions). **Depends on:** 8.
+19. [ ] libSQL/Turso driver (`libsql`) and Cloudflare D1 (REST). **Depends on:** 8.
+20. [ ] Generic ODBC driver (`odbc-api`): DSN/connection string, metadata-call catalog, reduced Capabilities. **Depends on:** 8, 5.
+21. [ ] Connection layer: TLS modes, SSH tunnel (russh), pooling, reconnect, timeouts, keyring storage, profile TOML store, recent files. **Done when:** connects through TLS and a tunnel on the server engines and opens SQLite/DuckDB files. **Depends on:** 11, 12, 13, 14.
+22. [ ] Explain in each driver (JSON/XML/text plan parsed into a common plan tree). **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18.
+23. [ ] Stats queries per engine (sizes, row counts, index usage, top queries, server status, sessions, locks), returning "prerequisite missing" where needed. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18.
+24. [ ] Admin queries per engine with `has_users` (users/roles/privileges, variables, process list, kill, maintenance commands). **Depends on:** 11, 12, 13, 16, 17, 18.
+
+## Diagram engine
+25. [ ] Diagram model from `Catalog` (tables, columns, edges, cardinality, inferred relations) and layered auto layout with grid fallback; 200 tables under 2 s. **Depends on:** 7.
+26. [ ] SVG writer and PNG export (resvg) from the scene model. **Depends on:** 25.
+27. [ ] Join-path finder and visual join query builder logic. **Depends on:** 25.
+
+## App shell and UI
+28. [ ] App shell: window, theme system (dark first from the sampled tokens, then light), tab strip, nav bar, sidebar, status bar, inspector, command palette, settings storage, session restore. **Depends on:** 3, 1.
+29. [ ] Light theme (sampled values in `docs/PRD.md` 7.2), Mica background material option and accent choice (Windows colour, presets, custom). **Depends on:** 28.
+30. [ ] Home page (recent connections, database cards, recent items). **Depends on:** 28.
+31. [ ] Connection manager UI: engine picker, profile editor per connection type (host, file, HTTP/cloud, ODBC), TLS and SSH fields, test, groups, colour tags, Workbench `connections.xml` import. **Depends on:** 21, 28.
+32. [ ] Object browser tree with filter, context menus, object info panel, lazy loading; hides features by Capabilities. **Depends on:** 28, 31.
+33. [ ] Virtualised streaming results grid (copy, sort, filter, blob/text viewer). **Depends on:** 28, 8.
+34. [ ] SQL editor: tabs, highlight, autocomplete, format, run modes, cancel, history, snippets, transactions toolbar, multiple result sets. **Depends on:** 32, 33.
+35. [ ] Visual Explain view. **Depends on:** 22, 34.
+36. [ ] Editable data view: inline edit, batch apply/discard, paging, filter. **Depends on:** 33.
+37. [ ] Table designer with SQL preview and apply. **Depends on:** 9, 32.
+38. [ ] Database, view, routine, trigger, sequence and event editors. **Depends on:** 37.
+39. [ ] Import/export wizards UI and dump/restore UI. **Depends on:** 10, 32.
+40. [ ] ER diagram view: render, drag, zoom/pan/minimap, search/focus, notation toggle, save layout, export PNG/SVG. **Depends on:** 25, 26, 32.
+41. [ ] Join diagram / visual query builder view. **Depends on:** 27, 40.
+42. [ ] Data-structure views (table cards, schema size treemap). **Depends on:** 23, 40.
+43. [ ] Usage charts and dashboards (sizes, row counts, index usage, queries, live status, local history file). **Depends on:** 23, 28.
+44. [ ] Admin UI: users and privileges, variables, process list, logs viewer, server info, maintenance actions. **Depends on:** 24, 32.
+45. [ ] Should-haves: forward engineering and diagram/live sync, schema diff and DDL export, search data in all tables, local service start/stop, config file editor, update check. **Depends on:** 40, 37.
+
+## Quality and release
+46. [ ] Run conformance and integration suites on every engine with a local or docker instance; fix defects. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 20.
+47. [ ] Run the opt-in cloud engine tests (Snowflake, Redshift, Azure SQL, Turso, D1, Aurora/RDS) with the user's test accounts; fix defects. **Depends on:** 18, 19, 46.
+48. [ ] Performance pass: startup, memory, 1M-row stream, 200-table diagram; record in `docs/performance.md`. **Depends on:** 34, 40, 43.
+49. [ ] Feature walk-through against the PRD acceptance criteria, parity table and engine matrix; screenshots in `docs/`. **Depends on:** 45, 46.
+50. [ ] Accessibility, DPI and error-path review (bad credentials, lost connection, huge values, missing Instant Client). **Depends on:** 49.
+51. [ ] Packaging: release build x64 and ARM64, Inno Setup installer, portable zip, app icon from `Branding/`. **Depends on:** 49.
+52. [ ] CI (fmt, clippy, tests with service containers, build artifacts) and `docs/release.md`. **Depends on:** 51.
+53. [ ] Publish the first release (version YY.MM.DD). **Depends on:** 52.
