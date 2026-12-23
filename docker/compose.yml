@@ -43,6 +43,8 @@ services:
 
   cockroach:
     image: cockroachdb/cockroach:latest
+    # On a slow disk the first start can time out internally; it succeeds when retried.
+    restart: on-failure:5
     command: start-single-node --insecure
     ports: ["127.0.0.1:26257:26257"]
     healthcheck:
@@ -53,8 +55,12 @@ services:
 
   yugabyte:
     image: yugabytedb/yugabyte:latest
+    # On a slow disk the first start can time out internally; it succeeds when retried.
+    restart: on-failure:5
     hostname: yugabyte
-    command: bin/yugabyted start --background=false --advertise_address=yugabyte
+    command: bin/yugabyted start --background=false --advertise_address=yugabyte --base_dir=/yb
+    # In memory: its start-up times out on a slow disk.
+    tmpfs: ["/yb:mode=1777"]
     ports: ["127.0.0.1:5433:5433"]
     healthcheck:
       test: ["CMD", "bin/ysqlsh", "-h", "yugabyte", "-c", "SELECT 1"]
@@ -99,6 +105,8 @@ services:
     environment:
       ORACLE_PASSWORD: ${SQV_DB_PASSWORD}
     ports: ["127.0.0.1:15210:1521"]
+    # The default 64 MB of shared memory is too small for Oracle.
+    shm_size: 1gb
     healthcheck:
       test: ["CMD", "healthcheck.sh"]
       interval: 10s
@@ -107,4 +115,5 @@ services:
 
   libsql:
     image: ghcr.io/tursodatabase/libsql-server:latest
-    ports: ["127.0.0.1:8080:8080"]
+    # Host port 8080 is often taken by IIS.
+    ports: ["127.0.0.1:18080:8080"]

@@ -33,7 +33,9 @@ def run(service, script, text):
     command = ["docker", "compose", "--env-file", str(DOCKER / ".env"), "-f", str(DOCKER / "compose.yml"),
                "exec", "-T", service,
                *(["sh", "-c", script] if isinstance(script, str) else script)]
-    subprocess.run(command, input=text.encode(), check=True, stdout=subprocess.DEVNULL)
+    result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:  # sqlplus reports errors on stdout
+        raise RuntimeError(result.stdout.decode(errors="replace")[-2000:])
 
 
 def load_mysql(target):
@@ -105,7 +107,7 @@ def load_libsql(_target):
     for sql_text in [*drops, *statements(sql("sqlite"))]:
         body = {"requests": [{"type": "execute", "stmt": {"sql": sql_text}}, {"type": "close"}]}
         request = urllib.request.Request(
-            "http://127.0.0.1:8080/v2/pipeline", json.dumps(body).encode(), {"Content-Type": "application/json"}
+            "http://127.0.0.1:18080/v2/pipeline", json.dumps(body).encode(), {"Content-Type": "application/json"}
         )
         with urllib.request.urlopen(request, timeout=120) as response:
             result = json.load(response)["results"][0]

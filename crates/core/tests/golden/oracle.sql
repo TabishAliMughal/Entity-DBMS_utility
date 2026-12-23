@@ -13,7 +13,7 @@ CREATE TABLE "order line" (
     "line" NUMBER(10) NOT NULL,
     "customer_id" NUMBER(10),
     PRIMARY KEY ("order_id", "line"),
-    CHECK (line > 0)
+    CHECK ("line" > 0)
 );
 
 ALTER TABLE "customer" ADD ("email" VARCHAR2(80));

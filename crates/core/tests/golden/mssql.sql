@@ -15,7 +15,7 @@ CREATE TABLE [shop].[order line] (
     [line] INT NOT NULL,
     [customer_id] INT NULL,
     PRIMARY KEY ([order_id], [line]),
-    CHECK (line > 0)
+    CHECK ([line] > 0)
 );
 
 ALTER TABLE [shop].[customer] ADD [email] VARCHAR(80) NULL;

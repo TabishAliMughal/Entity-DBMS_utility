@@ -11,7 +11,7 @@ CREATE TABLE "main"."order line" (
     "line" INT NOT NULL,
     "customer_id" INT,
     PRIMARY KEY ("order_id", "line"),
-    CHECK (line > 0)
+    CHECK ("line" > 0)
 );
 
 ALTER TABLE "main"."customer" ADD COLUMN "email" VARCHAR(80);
@@ -88,7 +88,7 @@ CREATE TABLE "main"."_sqv_new_order line" (
     "customer_id" INT,
     PRIMARY KEY ("order_id", "line"),
     CONSTRAINT "fk_line_customer" FOREIGN KEY ("customer_id") REFERENCES "customer" ("id") ON DELETE CASCADE,
-    CHECK (line > 0)
+    CHECK ("line" > 0)
 );
 INSERT INTO "main"."_sqv_new_order line" ("order_id", "line", "customer_id")
 SELECT "order_id", "line", "customer_id" FROM "main"."order line";
@@ -108,7 +108,7 @@ CREATE TABLE "main"."_sqv_new_order line" (
     "line" INT NOT NULL,
     "customer_id" INT,
     PRIMARY KEY ("order_id", "line"),
-    CHECK (line > 0)
+    CHECK ("line" > 0)
 );
 INSERT INTO "main"."_sqv_new_order line" ("order_id", "line", "customer_id")
 SELECT "order_id", "line", "customer_id" FROM "main"."order line";

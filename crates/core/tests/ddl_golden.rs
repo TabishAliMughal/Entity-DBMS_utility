@@ -73,7 +73,11 @@ fn script(d: Dialect) -> Vec<SchemaChange> {
         name: "order line".into(),
         columns: vec![column("order_id", int, false), column("line", int, false), column("customer_id", int, true)],
         primary_key: vec!["order_id".into(), "line".into()],
-        checks: if matches!(d, ClickHouse | Snowflake | Redshift) { Vec::new() } else { vec!["line > 0".into()] },
+        checks: if matches!(d, ClickHouse | Snowflake | Redshift) {
+            Vec::new()
+        } else {
+            vec![format!("{} > 0", d.quote("line"))]
+        },
         ..Default::default()
     };
     let fk = ForeignKey {
