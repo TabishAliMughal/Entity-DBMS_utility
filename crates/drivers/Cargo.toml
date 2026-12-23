@@ -6,6 +6,20 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+futures-util = "0.3"
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh"] }
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "sqlite", "postgres", "mysql"] }
+sqv-core = { version = "0.1.0", path = "../core" }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros", "net", "io-util"] }
+toml = "0.9"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "mysql"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

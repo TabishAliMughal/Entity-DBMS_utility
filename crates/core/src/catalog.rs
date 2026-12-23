@@ -33,6 +33,8 @@ pub struct Table {
     pub engine: Option<String>,
     /// SQLite table options such as `WITHOUT ROWID`.
     pub options: Option<String>,
+    /// Parts of the definition this model cannot express; engines that rebuild a table refuse if any.
+    pub rebuild_blockers: Vec<String>,
     pub row_estimate: Option<u64>,
     pub size_bytes: Option<u64>,
 }

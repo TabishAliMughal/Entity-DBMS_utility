@@ -140,6 +140,14 @@ pub trait Admin: Send + Sync {
     async fn kill(&self, process_id: &str) -> Result<()>;
 }
 
+/// One connection, for statements that depend on each other: scripts and transactions.
+#[async_trait]
+pub trait Session: Send {
+    async fn execute(&mut self, sql: &str) -> Result<ExecResult>;
+    /// Rolls back anything left open. Dropping without this is allowed but cannot clean up as well.
+    async fn finish(self: Box<Self>) -> Result<()>;
+}
+
 #[async_trait]
 pub trait Driver: Send + Sync {
     fn kind(&self) -> Engine;
@@ -152,11 +160,24 @@ pub trait Driver: Send + Sync {
     async fn catalog(&self, scope: &Scope) -> Result<Catalog>;
     async fn query(&self, sql: &str, opts: QueryOpts) -> Result<QueryResult>;
     async fn execute(&self, sql: &str) -> Result<ExecResult>;
+    async fn session(&self) -> Result<Box<dyn Session>> {
+        Err(crate::DbError::Unsupported("scripts on this engine".into()))
+    }
+
     async fn explain(&self, sql: &str) -> Result<Plan>;
     async fn ddl(&self, object: &ObjectRef) -> Result<String>;
 
     fn render_ddl(&self, change: &SchemaChange) -> Result<Vec<String>> {
         ddl::render(self.kind().dialect(), change)
+    }
+
+    /// Runs rendered DDL in order, stopping at the first error. Drivers of engines with
+    /// transactional DDL override this so that a failure leaves nothing behind.
+    async fn apply(&self, statements: &[String]) -> Result<()> {
+        for statement in statements {
+            self.execute(statement).await?;
+        }
+        Ok(())
     }
 
     async fn stats(&self, kind: StatKind) -> Result<DataSet>;

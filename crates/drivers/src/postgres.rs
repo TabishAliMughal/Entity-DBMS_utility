@@ -1,0 +1,616 @@
+//! PostgreSQL and the servers that speak its protocol.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::{
+    AssertSqlSafe, Column as _, ConnectOptions, Executor, Postgres, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
+};
+use sqv_core::{
+    Admin, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
+    ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
+    Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
+};
+
+use crate::common::{self, Lease, Sessions, flag, map_err, number, opt, row_stream, text, text_or_bytes};
+
+const D: Dialect = Dialect::Postgres;
+
+pub struct PostgresDriver {
+    pool: PgPool,
+    engine: Engine,
+    sessions: Sessions,
+}
+
+impl PostgresDriver {
+    pub async fn connect(options: PgConnectOptions, host: &str, timeout: Duration) -> Result<Self> {
+        // Cached column descriptions would go stale after schema changes.
+        let options = options.statement_cache_capacity(0).application_name("Entity SQL Viewer");
+        // One direct attempt first: the pool would retry and report only a timeout.
+        let first = tokio::time::timeout(timeout, options.connect())
+            .await
+            .map_err(|_| DbError::Timeout(format!("no answer within {} s", timeout.as_secs())))?
+            .map_err(map_err)?;
+        sqlx::Connection::close(first).await.map_err(map_err)?;
+        let pool = PgPoolOptions::new().max_connections(5).acquire_timeout(timeout).connect_lazy_with(options);
+        let mut driver = Self { pool, engine: Engine::PostgreSql, sessions: Sessions::default() };
+        driver.engine = driver.detect(host).await?;
+        Ok(driver)
+    }
+
+    async fn detect(&self, host: &str) -> Result<Engine> {
+        let version = self.scalar("SELECT version()").await?;
+        Ok(if version.contains("Redshift") {
+            Engine::Redshift
+        } else if version.contains("CockroachDB") {
+            Engine::CockroachDb
+        } else if version.contains("-YB-") {
+            Engine::YugabyteDb
+        } else if self.scalar("SELECT count(*) FROM pg_proc WHERE proname = 'aurora_version'").await? != "0" {
+            Engine::AuroraPostgres
+        } else if host.ends_with(".rds.amazonaws.com") {
+            Engine::RdsPostgres
+        } else {
+            Engine::PostgreSql
+        })
+    }
+
+    async fn conn(&self) -> Result<PoolConnection<Postgres>> {
+        self.pool.acquire().await.map_err(map_err)
+    }
+
+    async fn rows(&self, sql: &str) -> Result<Vec<Row>> {
+        let mut conn = self.conn().await?;
+        let rows = sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).fetch_all(&mut *conn).await.map_err(map_err)?;
+        rows.iter().map(decode).collect()
+    }
+
+    async fn scalar(&self, sql: &str) -> Result<String> {
+        Ok(self.rows(sql).await?.first().map(|r| text(r, 0)).unwrap_or_default())
+    }
+
+    /// SQL condition selecting the schemas of `scope`, on the column `column`.
+    fn schema_filter(scope: &Scope, column: &str) -> String {
+        match &scope.schema {
+            Some(schema) => format!("{column} = {}", D.literal(schema)),
+            None => format!(
+                "{column} NOT IN ('information_schema', 'crdb_internal', 'pg_extension') AND {column} NOT LIKE 'pg!_%' ESCAPE '!'"
+            ),
+        }
+    }
+
+    async fn pg_catalog(&self, scope: &Scope) -> Result<Catalog> {
+        let filter = Self::schema_filter(scope, "n.nspname");
+        let from = "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace";
+        let mut schemas: BTreeMap<String, Schema> = self
+            .rows(&format!("SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE {filter}"))
+            .await?
+            .iter()
+            .map(|r| (text(r, 0), Schema { name: text(r, 0), ..Default::default() }))
+            .collect();
+        let mut tables: BTreeMap<(String, String), Table> = BTreeMap::new();
+        let mut views: BTreeMap<(String, String), View> = BTreeMap::new();
+
+        // CockroachDB has no size function.
+        let size = if self.engine == Engine::CockroachDb { "NULL" } else { "pg_total_relation_size(c.oid)" };
+        for r in self
+            .rows(&format!(
+                "SELECT n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class'), c.reltuples::bigint, \
+                 CASE WHEN c.relkind IN ('r', 'p', 'm') THEN {size} END, \
+                 CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid) END \
+                 {from} WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND {filter}"
+            ))
+            .await?
+        {
+            let key = (text(&r, 0), text(&r, 1));
+            match text(&r, 2).as_str() {
+                "S" => {
+                    if let Some(s) = schemas.get_mut(&key.0) {
+                        s.sequences.push(key.1);
+                    }
+                }
+                kind @ ("v" | "m") => {
+                    let view = View {
+                        name: key.1.clone(),
+                        definition: text(&r, 6).trim().trim_end_matches(';').to_owned(),
+                        materialized: kind == "m",
+                        ..Default::default()
+                    };
+                    views.insert(key, view);
+                }
+                _ => {
+                    let table = Table {
+                        schema: Some(key.0.clone()),
+                        name: key.1.clone(),
+                        comment: opt(&r, 3),
+                        row_estimate: number(&r, 4),
+                        size_bytes: number(&r, 5),
+                        ..Default::default()
+                    };
+                    tables.insert(key, table);
+                }
+            }
+        }
+
+        for r in self
+            .rows(&format!(
+                "SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+                 pg_get_expr(d.adbin, d.adrelid), a.attidentity, a.attgenerated, \
+                 CASE WHEN a.attcollation <> t.typcollation THEN l.collname END, col_description(c.oid, a.attnum) \
+                 {from} JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+                 JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+                 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
+                 LEFT JOIN pg_catalog.pg_collation l ON l.oid = a.attcollation \
+                 WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'v', 'm') AND {filter} \
+                 ORDER BY n.nspname, c.relname, a.attnum"
+            ))
+            .await?
+        {
+            let key = (text(&r, 0), text(&r, 1));
+            let generated = !text(&r, 7).trim().is_empty();
+            let column = Column {
+                name: text(&r, 2),
+                data_type: text(&r, 3),
+                nullable: !flag(&r, 4),
+                default: opt(&r, 5).filter(|_| !generated),
+                generated: opt(&r, 5).filter(|_| generated),
+                auto_increment: !text(&r, 6).trim().is_empty(),
+                collation: opt(&r, 8),
+                comment: opt(&r, 9),
+            };
+            if let Some(table) = tables.get_mut(&key) {
+                table.columns.push(column);
+            } else if let Some(view) = views.get_mut(&key) {
+                view.columns.push(column);
+            }
+        }
+
+        for r in self
+            .rows(&format!(
+                "SELECT n.nspname, c.relname, ic.relname, i.indisunique, i.indisprimary, am.amname, \
+                 pg_get_expr(i.indpred, i.indrelid), pg_get_indexdef(i.indexrelid, k.k::int, true), \
+                 (i.indoption[k.k - 1]::int & 1) \
+                 {from} JOIN pg_catalog.pg_index i ON i.indrelid = c.oid \
+                 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+                 JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+                 JOIN generate_series(1, 32) AS k(k) ON k.k <= i.indnkeyatts \
+                 WHERE {filter} ORDER BY n.nspname, c.relname, ic.relname, k.k"
+            ))
+            .await?
+        {
+            let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) else { continue };
+            let name = text(&r, 2);
+            let column = crate::sqlite_ddl::unquote(&text(&r, 7));
+            if flag(&r, 4) {
+                table.primary_key_name = Some(name);
+                table.primary_key.push(column);
+                continue;
+            }
+            if table.indexes.last().is_none_or(|i| i.name != name) {
+                // The default method of each server is left out.
+                let kind = opt(&r, 5).filter(|k| !matches!(k.as_str(), "btree" | "prefix" | "lsm"));
+                table.indexes.push(Index {
+                    name,
+                    unique: flag(&r, 3),
+                    kind,
+                    predicate: opt(&r, 6),
+                    ..Default::default()
+                });
+            }
+            if let Some(index) = table.indexes.last_mut() {
+                index.columns.push(IndexColumn { name: column, descending: text(&r, 8) == "1" });
+            }
+        }
+
+        for r in self
+            .rows(&format!(
+                "SELECT n.nspname, c.relname, o.conname, a.attname, fn.nspname, fc.relname, fa.attname, \
+                 o.confdeltype, o.confupdtype \
+                 {from} JOIN pg_catalog.pg_constraint o ON o.conrelid = c.oid AND o.contype = 'f' \
+                 JOIN generate_series(1, 32) AS k(k) ON k.k <= array_length(o.conkey, 1) \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = o.conkey[k.k] \
+                 JOIN pg_catalog.pg_class fc ON fc.oid = o.confrelid \
+                 JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+                 JOIN pg_catalog.pg_attribute fa ON fa.attrelid = fc.oid AND fa.attnum = o.confkey[k.k] \
+                 WHERE {filter} ORDER BY n.nspname, c.relname, o.conname, k.k"
+            ))
+            .await?
+        {
+            let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) else { continue };
+            let name = text(&r, 2);
+            if table.foreign_keys.last().is_none_or(|f| f.name != name) {
+                table.foreign_keys.push(ForeignKey {
+                    name,
+                    ref_schema: opt(&r, 4),
+                    ref_table: text(&r, 5),
+                    on_delete: fk_action(&text(&r, 7)),
+                    on_update: fk_action(&text(&r, 8)),
+                    ..Default::default()
+                });
+            }
+            if let Some(key) = table.foreign_keys.last_mut() {
+                key.columns.push(text(&r, 3));
+                key.ref_columns.push(text(&r, 6));
+            }
+        }
+
+        for r in self
+            .rows(&format!(
+                "SELECT n.nspname, c.relname, pg_get_expr(o.conbin, o.conrelid) \
+                 {from} JOIN pg_catalog.pg_constraint o ON o.conrelid = c.oid AND o.contype = 'c' \
+                 WHERE {filter} ORDER BY n.nspname, c.relname, o.conname"
+            ))
+            .await?
+        {
+            if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
+                table.checks.push(text(&r, 2));
+            }
+        }
+
+        // CockroachDB and others may lack trigger or routine support; the rest of the catalog still shows.
+        let triggers = format!(
+            "SELECT n.nspname, c.relname, pg_get_triggerdef(t.oid) {from} \
+             JOIN pg_catalog.pg_trigger t ON t.tgrelid = c.oid WHERE NOT t.tgisinternal AND {filter} ORDER BY t.tgname"
+        );
+        for r in self.rows(&triggers).await.unwrap_or_default() {
+            if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
+                table.triggers.push(text(&r, 2));
+            }
+        }
+        let routines = format!(
+            "SELECT n.nspname, p.proname, p.prokind FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind IN ('f', 'p') AND {filter} ORDER BY p.proname"
+        );
+        for r in self.rows(&routines).await.unwrap_or_default() {
+            if let Some(s) = schemas.get_mut(&text(&r, 0)) {
+                s.routines.push(Routine { name: text(&r, 1), function: text(&r, 2) == "f" });
+            }
+        }
+        Ok(assemble(schemas, tables, views))
+    }
+
+    /// Catalog from `information_schema` alone, for Redshift, which lacks most of `pg_catalog`.
+    async fn standard_catalog(&self, scope: &Scope) -> Result<Catalog> {
+        let filter = Self::schema_filter(scope, "c.table_schema");
+        let mut schemas = BTreeMap::new();
+        let mut tables: BTreeMap<(String, String), Table> = BTreeMap::new();
+        let mut views: BTreeMap<(String, String), View> = BTreeMap::new();
+        for r in self
+            .rows(&format!(
+                "SELECT c.table_schema, c.table_name, c.table_type FROM information_schema.tables c WHERE {filter}"
+            ))
+            .await?
+        {
+            let key = (text(&r, 0), text(&r, 1));
+            schemas.entry(key.0.clone()).or_insert_with(|| Schema { name: key.0.clone(), ..Default::default() });
+            if text(&r, 2) == "VIEW" {
+                views.insert(key.clone(), View { name: key.1, ..Default::default() });
+            } else {
+                let table = Table { schema: Some(key.0.clone()), name: key.1.clone(), ..Default::default() };
+                tables.insert(key, table);
+            }
+        }
+        for r in self
+            .rows(&format!(
+                "SELECT c.table_schema, c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_default, \
+                 c.character_maximum_length FROM information_schema.columns c WHERE {filter} \
+                 ORDER BY c.table_schema, c.table_name, c.ordinal_position"
+            ))
+            .await?
+        {
+            let key = (text(&r, 0), text(&r, 1));
+            let length = opt(&r, 6).map(|n| format!("({n})")).unwrap_or_default();
+            let column = Column {
+                name: text(&r, 2),
+                data_type: format!("{}{length}", text(&r, 3)),
+                nullable: flag(&r, 4),
+                default: opt(&r, 5),
+                ..Default::default()
+            };
+            if let Some(table) = tables.get_mut(&key) {
+                table.columns.push(column);
+            } else if let Some(view) = views.get_mut(&key) {
+                view.columns.push(column);
+            }
+        }
+        for r in self
+            .rows(&format!(
+                "SELECT c.table_schema, c.table_name, c.constraint_name, c.constraint_type, k.column_name, \
+                 f.table_schema, f.table_name, f.column_name \
+                 FROM information_schema.table_constraints c \
+                 JOIN information_schema.key_column_usage k ON k.constraint_schema = c.constraint_schema \
+                 AND k.constraint_name = c.constraint_name AND k.table_name = c.table_name \
+                 LEFT JOIN information_schema.referential_constraints r ON r.constraint_schema = c.constraint_schema \
+                 AND r.constraint_name = c.constraint_name \
+                 LEFT JOIN information_schema.key_column_usage f ON f.constraint_schema = r.unique_constraint_schema \
+                 AND f.constraint_name = r.unique_constraint_name AND f.ordinal_position = k.position_in_unique_constraint \
+                 WHERE {filter} ORDER BY c.table_schema, c.table_name, c.constraint_name, k.ordinal_position"
+            ))
+            .await?
+        {
+            let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) else { continue };
+            let (name, column) = (text(&r, 2), text(&r, 4));
+            match text(&r, 3).as_str() {
+                "PRIMARY KEY" => {
+                    table.primary_key_name = Some(name);
+                    table.primary_key.push(column);
+                }
+                "UNIQUE" => {
+                    if table.indexes.last().is_none_or(|i| i.name != name) {
+                        table.indexes.push(Index { name, unique: true, ..Default::default() });
+                    }
+                    if let Some(index) = table.indexes.last_mut() {
+                        index.columns.push(IndexColumn { name: column, descending: false });
+                    }
+                }
+                "FOREIGN KEY" => {
+                    if table.foreign_keys.last().is_none_or(|f| f.name != name) {
+                        table.foreign_keys.push(ForeignKey {
+                            name,
+                            ref_schema: opt(&r, 5),
+                            ref_table: text(&r, 6),
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(key) = table.foreign_keys.last_mut() {
+                        key.columns.push(column);
+                        key.ref_columns.push(text(&r, 7));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(assemble(schemas, tables, views))
+    }
+}
+
+fn assemble(
+    mut schemas: BTreeMap<String, Schema>,
+    tables: BTreeMap<(String, String), Table>,
+    views: BTreeMap<(String, String), View>,
+) -> Catalog {
+    for ((schema, _), table) in tables {
+        if let Some(s) = schemas.get_mut(&schema) {
+            s.tables.push(table);
+        }
+    }
+    for ((schema, _), view) in views {
+        if let Some(s) = schemas.get_mut(&schema) {
+            s.views.push(view);
+        }
+    }
+    Catalog { schemas: schemas.into_values().collect() }
+}
+
+fn fk_action(code: &str) -> FkAction {
+    match code {
+        "r" => FkAction::Restrict,
+        "c" => FkAction::Cascade,
+        "n" => FkAction::SetNull,
+        "d" => FkAction::SetDefault,
+        _ => FkAction::NoAction,
+    }
+}
+
+/// Rows of the simple query protocol arrive as text; the type name decides the variant.
+fn decode(row: &PgRow) -> Result<Row> {
+    (0..row.len())
+        .map(|i| {
+            let raw = row.try_get_raw(i).map_err(map_err)?;
+            if raw.is_null() {
+                return Ok(Value::Null);
+            }
+            let kind = raw.type_info().name().to_owned();
+            let bytes = raw.as_bytes().map_err(|e| DbError::Other(e.to_string()))?;
+            let Ok(s) = std::str::from_utf8(bytes) else { return Ok(Value::Bytes(bytes.to_vec())) };
+            let owned = || s.to_owned();
+            Ok(match kind.as_str() {
+                "BOOL" => Value::Bool(s == "t"),
+                "INT2" | "INT4" | "INT8" | "OID" => s.parse().map_or_else(|_| Value::Text(owned()), Value::Int),
+                "FLOAT4" | "FLOAT8" => s.parse().map_or_else(|_| Value::Text(owned()), Value::Float),
+                "NUMERIC" => Value::Decimal(owned()),
+                "BYTEA" => s.strip_prefix("\\x").and_then(unhex).map_or_else(|| text_or_bytes(bytes), Value::Bytes),
+                "JSON" | "JSONB" => Value::Json(owned()),
+                "DATE" | "TIME" | "TIMETZ" | "TIMESTAMP" | "TIMESTAMPTZ" | "INTERVAL" => Value::Temporal(owned()),
+                _ => Value::Text(owned()),
+            })
+        })
+        .collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+fn result_columns(columns: &[PgColumn]) -> Vec<ResultColumn> {
+    columns
+        .iter()
+        .map(|c| ResultColumn { name: c.name().to_owned(), data_type: c.type_info().name().to_owned() })
+        .collect()
+}
+
+async fn fetch_on(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<DataSet> {
+    let statement = (&mut **conn).prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await.map_err(map_err)?;
+    let columns = result_columns(statement.columns());
+    let rows = sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).fetch_all(&mut **conn).await.map_err(map_err)?;
+    Ok(DataSet { columns, rows: rows.iter().map(decode).collect::<Result<_>>()? })
+}
+
+async fn run(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<u64> {
+    let done = sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).execute(&mut **conn).await.map_err(map_err)?;
+    Ok(done.rows_affected())
+}
+
+struct PgSession(PoolConnection<Postgres>);
+
+#[async_trait]
+impl Session for PgSession {
+    async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
+        Ok(ExecResult { rows_affected: run(&mut self.0, sql).await? })
+    }
+
+    async fn finish(self: Box<Self>) -> Result<()> {
+        // The connection was marked to close, which discards the transaction and session settings.
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Driver for PostgresDriver {
+    fn kind(&self) -> Engine {
+        self.engine
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.engine.capabilities()
+    }
+
+    async fn ping(&self) -> Result<ServerInfo> {
+        Ok(ServerInfo { version: self.scalar("SELECT version()").await?, flavour: Some(self.engine) })
+    }
+
+    async fn catalog(&self, scope: &Scope) -> Result<Catalog> {
+        if self.engine == Engine::Redshift { self.standard_catalog(scope).await } else { self.pg_catalog(scope).await }
+    }
+
+    async fn query(&self, sql: &str, opts: QueryOpts) -> Result<QueryResult> {
+        let mut conn = self.conn().await?;
+        let session = fetch_on(&mut conn, "SELECT pg_backend_pid()").await?;
+        let session = session.rows.first().and_then(|r| number(r, 0)).unwrap_or_default();
+        let statement = (&mut *conn).prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await.map_err(map_err)?;
+        let columns = result_columns(statement.columns());
+        drop(statement);
+        let running = self.sessions.start(opts.cancel.id(), session);
+        let lease = Lease { conn, done: false, discard_unfinished: true, _running: Some(running) };
+        Ok(QueryResult { columns, rows: row_stream!(lease, sql.to_owned(), opts, decode) })
+    }
+
+    async fn execute(&self, sql: &str) -> Result<ExecResult> {
+        Ok(ExecResult { rows_affected: run(&mut self.conn().await?, sql).await? })
+    }
+
+    async fn apply(&self, statements: &[String]) -> Result<()> {
+        let mut conn = self.conn().await?;
+        let statements = statements.to_vec();
+        // A task of its own, so that a dropped caller cannot leave the transaction open.
+        let task = tokio::spawn(async move {
+            run(&mut conn, "BEGIN").await?;
+            let mut outcome = Ok(());
+            for statement in &statements {
+                outcome = run(&mut conn, statement).await.map(drop);
+                if outcome.is_err() {
+                    break;
+                }
+            }
+            let end = if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            let ended = run(&mut conn, end).await.map(drop);
+            outcome.and(ended)
+        });
+        task.await.map_err(|e| DbError::Other(e.to_string()))?
+    }
+
+    async fn session(&self) -> Result<Box<dyn Session>> {
+        let conn = self.conn().await?;
+        let mut conn = conn;
+        // Session settings made by the script must not reach other queries.
+        conn.close_on_drop();
+        Ok(Box::new(PgSession(conn)))
+    }
+
+    async fn explain(&self, _sql: &str) -> Result<Plan> {
+        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    }
+
+    async fn ddl(&self, object: &ObjectRef) -> Result<String> {
+        let missing = || DbError::Other(format!("no object named {}", object.name));
+        let schema = match &object.schema {
+            Some(s) => s.clone(),
+            None => self.scalar("SELECT current_schema()").await?,
+        };
+        let (s, n) = (D.literal(&schema), D.literal(&object.name));
+        let scripts = match object.kind {
+            ObjectKind::Table | ObjectKind::View => {
+                let catalog = self.catalog(&Scope { database: None, schema: Some(schema.clone()) }).await?;
+                let found = catalog.schemas.into_iter().next().ok_or_else(missing)?;
+                if let Some(mut table) = found.tables.into_iter().find(|t| t.name == object.name) {
+                    let triggers = std::mem::take(&mut table.triggers);
+                    let mut scripts = ddl::render(D, &SchemaChange::CreateTable(Box::new(table)))?;
+                    scripts.extend(triggers);
+                    scripts
+                } else {
+                    let view = found.views.into_iter().find(|v| v.name == object.name).ok_or_else(missing)?;
+                    let kind = if view.materialized { "MATERIALIZED VIEW" } else { "VIEW" };
+                    vec![format!("CREATE {kind} {} AS\n{}", D.qualify(Some(&schema), &view.name), view.definition)]
+                }
+            }
+            ObjectKind::Routine => common::column(&DataSet {
+                columns: Vec::new(),
+                rows: self
+                    .rows(&format!(
+                        "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                         WHERE n.nspname = {s} AND p.proname = {n}"
+                    ))
+                    .await?,
+            }),
+            ObjectKind::Trigger => common::column(&DataSet {
+                columns: Vec::new(),
+                rows: self
+                    .rows(&format!(
+                        "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {s} AND t.tgname = {n}"
+                    ))
+                    .await?,
+            }),
+            ObjectKind::Sequence => self
+                .rows(&format!(
+                    "SELECT data_type, start_value, increment, minimum_value, maximum_value \
+                     FROM information_schema.sequences WHERE sequence_schema = {s} AND sequence_name = {n}"
+                ))
+                .await?
+                .iter()
+                .map(|r| {
+                    format!(
+                        "CREATE SEQUENCE {} AS {} START WITH {} INCREMENT BY {} MINVALUE {} MAXVALUE {}",
+                        D.qualify(Some(&schema), &object.name),
+                        text(r, 0),
+                        text(r, 1),
+                        text(r, 2),
+                        text(r, 3),
+                        text(r, 4),
+                    )
+                })
+                .collect(),
+            ObjectKind::Event => return Err(DbError::Unsupported("events in PostgreSQL".into())),
+        };
+        if scripts.is_empty() {
+            return Err(missing());
+        }
+        Ok(scripts.iter().map(|s| format!("{};", s.trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n"))
+    }
+
+    async fn stats(&self, kind: StatKind) -> Result<DataSet> {
+        Err(DbError::Unsupported(format!("{kind:?} statistics are not implemented yet")))
+    }
+
+    async fn admin(&self) -> Result<Box<dyn Admin>> {
+        Err(DbError::Unsupported("administration is not implemented yet".into()))
+    }
+
+    async fn cancel(&self, token: &CancelToken) -> Result<()> {
+        token.mark_cancelled();
+        if let Some(session) = self.sessions.session(token.id()) {
+            // CockroachDB session ids do not work with this; its stream stops at the next chunk.
+            if self.engine != Engine::CockroachDb {
+                self.scalar(&format!("SELECT pg_cancel_backend({session})")).await?;
+            }
+        }
+        Ok(())
+    }
+}

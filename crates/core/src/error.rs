@@ -15,6 +15,9 @@ pub enum DbError {
     Permission(String),
     #[error("cancelled")]
     Cancelled,
+    /// The SSH server's key has not been accepted before; ask the user, then call `trust_host_key`.
+    #[error("unknown SSH host key {fingerprint} for {host}:{port}")]
+    UnknownHostKey { host: String, port: u16, fingerprint: String, key: String },
     #[error("database client library is missing; download it from {url}")]
     ClientMissing { url: String },
     #[error("prerequisite missing: {0}")]

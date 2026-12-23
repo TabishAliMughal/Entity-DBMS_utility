@@ -1,0 +1,122 @@
+//! Turns a saved profile and its secrets into a connected driver.
+
+use std::path::Path;
+use std::time::Duration;
+
+use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqv_core::{ConnectionProfile, DbError, Dialect, Driver, HostTarget, Result, Target, TlsMode};
+
+use crate::{MySqlDriver, PostgresDriver, SqliteDriver, Tunnel};
+
+/// What is kept in the credential store rather than in the profile.
+#[derive(Clone, Default)]
+pub struct Secrets {
+    pub password: Option<String>,
+    /// SSH password, or the passphrase of the SSH key file.
+    pub ssh: Option<String>,
+}
+
+pub struct Connection {
+    pub driver: Box<dyn Driver>,
+    _tunnel: Option<Tunnel>,
+}
+
+/// `known_hosts` is the app's list of accepted SSH host keys.
+pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts: &Path) -> Result<Connection> {
+    profile.validate()?;
+    let timeout = Duration::from_secs(profile.timeout_secs.max(1).into());
+    let dialect = profile.engine.dialect();
+    match &profile.target {
+        Target::File { path } if dialect == Dialect::Sqlite => {
+            let driver = SqliteDriver::open(path, profile.read_only, false, timeout).await?;
+            Ok(Connection { driver: Box::new(driver), _tunnel: None })
+        }
+        Target::Host(target) if matches!(dialect, Dialect::MySql | Dialect::Postgres | Dialect::Redshift) => {
+            let tunnel = match &target.ssh {
+                Some(_) if target.tls == TlsMode::VerifyFull => {
+                    return Err(DbError::Tls(
+                        "the server name cannot be verified through an SSH tunnel; choose verify-ca".into(),
+                    ));
+                }
+                Some(ssh) => Some(
+                    Tunnel::open(ssh, secrets.ssh.as_deref(), known_hosts, &target.host, target.port, timeout).await?,
+                ),
+                None => None,
+            };
+            let (host, port) = match &tunnel {
+                Some(tunnel) => ("127.0.0.1", tunnel.local_port),
+                None => (target.host.as_str(), target.port),
+            };
+            let password = secrets.password.as_deref();
+            let driver: Box<dyn Driver> = if dialect == Dialect::MySql {
+                let options = mysql_options(target, host, port, password);
+                Box::new(MySqlDriver::connect(options, &target.host, timeout, profile.read_only).await?)
+            } else {
+                let mut options = pg_options(target, host, port, password);
+                if profile.read_only {
+                    options = options.options([("default_transaction_read_only", "on")]);
+                }
+                Box::new(PostgresDriver::connect(options, &target.host, timeout).await?)
+            };
+            Ok(Connection { driver, _tunnel: tunnel })
+        }
+        _ => Err(DbError::Unsupported(format!("connecting to {} this way yet", profile.engine.name()))),
+    }
+}
+
+fn pg_options(target: &HostTarget, host: &str, port: u16, password: Option<&str>) -> PgConnectOptions {
+    let mode = match target.tls {
+        TlsMode::Disable => PgSslMode::Disable,
+        TlsMode::Prefer => PgSslMode::Prefer,
+        TlsMode::Require => PgSslMode::Require,
+        TlsMode::VerifyCa => PgSslMode::VerifyCa,
+        TlsMode::VerifyFull => PgSslMode::VerifyFull,
+    };
+    // Built from empty values so that PG* environment variables and .pgpass do not change the target.
+    let mut options =
+        PgConnectOptions::new_without_pgpass().host(host).port(port).username(&target.user).ssl_mode(mode);
+    if let Some(password) = password {
+        options = options.password(password);
+    }
+    if let Some(database) = &target.database {
+        options = options.database(database);
+    }
+    if let Some(file) = &target.ca_file {
+        options = options.ssl_root_cert(file);
+    }
+    if let Some(file) = &target.client_cert_file {
+        options = options.ssl_client_cert(file);
+    }
+    if let Some(file) = &target.client_key_file {
+        options = options.ssl_client_key(file);
+    }
+    options
+}
+
+fn mysql_options(target: &HostTarget, host: &str, port: u16, password: Option<&str>) -> MySqlConnectOptions {
+    let mode = match target.tls {
+        TlsMode::Disable => MySqlSslMode::Disabled,
+        TlsMode::Prefer => MySqlSslMode::Preferred,
+        TlsMode::Require => MySqlSslMode::Required,
+        TlsMode::VerifyCa => MySqlSslMode::VerifyCa,
+        TlsMode::VerifyFull => MySqlSslMode::VerifyIdentity,
+    };
+    let mut options = MySqlConnectOptions::new().host(host).port(port).username(&target.user).ssl_mode(mode);
+    if let Some(password) = password {
+        options = options.password(password);
+    }
+    if let Some(database) = &target.database {
+        options = options.database(database);
+    }
+    if let Some(file) = &target.ca_file {
+        options = options.ssl_ca(file);
+    }
+    if let Some(file) = &target.client_cert_file {
+        options = options.ssl_client_cert(file);
+    }
+    if let Some(file) = &target.client_key_file {
+        options = options.ssl_client_key(file);
+    }
+    options
+}

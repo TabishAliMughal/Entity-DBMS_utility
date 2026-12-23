@@ -597,6 +597,12 @@ fn alter_reindexed(d: Dialect, old: &Table, actions: &[TableAction]) -> Result<V
 // shortcut: an AUTOINCREMENT counter restarts from the highest copied id; copy sqlite_sequence if that matters.
 fn rebuild_sqlite(old: &Table, actions: &[TableAction]) -> Result<Vec<String>> {
     let d = Dialect::Sqlite;
+    if !old.rebuild_blockers.is_empty() {
+        return unsupported(d, &format!("rebuilding {} would lose: {}", old.name, old.rebuild_blockers.join(", ")));
+    }
+    if !old.triggers.is_empty() && actions.iter().any(|a| matches!(a, TableAction::RenameColumn { .. })) {
+        return unsupported(d, "renaming a column together with a rebuild of a table with triggers (rename first)");
+    }
     let Applied { table: mut new, copied, rename } = apply(old, actions)?;
 
     let temp = format!("_sqv_new_{}", old.name);

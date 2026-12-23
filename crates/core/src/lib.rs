@@ -2,6 +2,8 @@
 
 pub mod conformance;
 pub mod ddl;
+pub mod sql;
+pub mod transfer;
 
 mod catalog;
 mod change;
