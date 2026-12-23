@@ -9,13 +9,15 @@ use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, Postgres, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
 };
+use tokio::sync::mpsc;
 use sqv_core::{
+    Batch,
     Admin, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
     ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
     Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
 };
 
-use crate::common::{self, Lease, Sessions, flag, map_err, number, opt, row_stream, text, text_or_bytes};
+use crate::common::{self, Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes};
 
 const D: Dialect = Dialect::Postgres;
 
@@ -35,7 +37,7 @@ impl PostgresDriver {
             .map_err(|_| DbError::Timeout(format!("no answer within {} s", timeout.as_secs())))?
             .map_err(map_err)?;
         sqlx::Connection::close(first).await.map_err(map_err)?;
-        let pool = PgPoolOptions::new().max_connections(5).acquire_timeout(timeout).connect_lazy_with(options);
+        let pool = PgPoolOptions::new().max_connections(16).acquire_timeout(timeout).connect_lazy_with(options);
         let mut driver = Self { pool, engine: Engine::PostgreSql, sessions: Sessions::default() };
         driver.engine = driver.detect(host).await?;
         Ok(driver)
@@ -448,12 +450,23 @@ async fn run(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<u64> {
     Ok(done.rows_affected())
 }
 
-struct PgSession(PoolConnection<Postgres>);
+struct PgSession {
+    conn: PoolConnection<Postgres>,
+    /// Server session id, for cancel.
+    id: String,
+    running: Sessions,
+}
 
 #[async_trait]
 impl Session for PgSession {
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
-        Ok(ExecResult { rows_affected: run(&mut self.0, sql).await? })
+        Ok(ExecResult { rows_affected: run(&mut self.conn, sql).await? })
+    }
+
+    async fn query(&mut self, sql: &str, opts: QueryOpts, out: mpsc::Sender<Batch>) -> Result<()> {
+        let _running = self.running.start(opts.cancel.id(), self.id.clone());
+        let conn = &mut self.conn;
+        session_query!(conn, sql, opts, out, result_columns, decode)
     }
 
     async fn finish(self: Box<Self>) -> Result<()> {
@@ -528,11 +541,12 @@ impl Driver for PostgresDriver {
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {
-        let conn = self.conn().await?;
-        let mut conn = conn;
+        let mut conn = self.conn().await?;
         // Session settings made by the script must not reach other queries.
         conn.close_on_drop();
-        Ok(Box::new(PgSession(conn)))
+        let identify = if self.engine == Engine::CockroachDb { "SHOW session_id" } else { "SELECT pg_backend_pid()" };
+        let id = fetch_on(&mut conn, identify).await?.rows.first().map(|r| text(r, 0)).unwrap_or_default();
+        Ok(Box::new(PgSession { conn, id, running: self.sessions.clone() }))
     }
 
     async fn explain(&self, _sql: &str) -> Result<Plan> {

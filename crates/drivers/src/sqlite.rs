@@ -8,13 +8,15 @@ use async_trait::async_trait;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column as _, Executor, Row as _, SqlSafeStr, Sqlite, Statement, TypeInfo, ValueRef};
+use tokio::sync::mpsc;
 use sqv_core::{
+    Batch,
     Admin, CancelToken, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction, ForeignKey,
     Index, IndexColumn, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Row, Schema, Scope, ServerInfo,
     Session, StatKind, Table, Value, View,
 };
 
-use crate::common::{self, Lease, flag, map_err, number, opt, row_stream, text};
+use crate::common::{self, Lease, flag, map_err, number, opt, row_stream, session_query, text};
 use crate::sqlite_ddl;
 
 const D: Dialect = Dialect::Sqlite;
@@ -37,7 +39,7 @@ impl SqliteDriver {
         let pool = if memory {
             SqlitePoolOptions::new().max_connections(1).idle_timeout(None).max_lifetime(None)
         } else {
-            SqlitePoolOptions::new().max_connections(4)
+            SqlitePoolOptions::new().max_connections(16)
         };
         let pool = pool.acquire_timeout(timeout).connect_with(options).await.map_err(map_err)?;
         let driver = Self { pool };
@@ -320,6 +322,15 @@ struct SqliteSession(PoolConnection<Sqlite>);
 impl Session for SqliteSession {
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
         Ok(ExecResult { rows_affected: run(&mut self.0, sql).await? })
+    }
+
+    async fn query(&mut self, sql: &str, opts: QueryOpts, out: mpsc::Sender<Batch>) -> Result<()> {
+        let token = opts.cancel.clone();
+        self.0.lock_handle().await.map_err(map_err)?.set_progress_handler(1000, move || !token.is_cancelled());
+        let conn = &mut self.0;
+        let done = async { session_query!(conn, sql, opts, out, result_columns, decode) }.await;
+        self.0.lock_handle().await.map_err(map_err)?.remove_progress_handler();
+        done
     }
 
     async fn finish(mut self: Box<Self>) -> Result<()> {

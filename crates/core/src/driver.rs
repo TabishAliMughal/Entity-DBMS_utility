@@ -140,10 +140,21 @@ pub trait Admin: Send + Sync {
     async fn kill(&self, process_id: &str) -> Result<()>;
 }
 
-/// One connection, for statements that depend on each other: scripts and transactions.
+/// What a session query sends, in order: columns then chunks of rows, or only the affected count.
+#[derive(Clone, Debug)]
+pub enum Batch {
+    Columns(Vec<ResultColumn>),
+    Rows(Vec<Row>),
+    Affected(u64),
+}
+
+/// One connection, for statements that depend on each other: scripts, transactions and the editor.
 #[async_trait]
 pub trait Session: Send {
     async fn execute(&mut self, sql: &str) -> Result<ExecResult>;
+    /// Runs one statement and sends its result to `out`; dropping the receiver stops the reading.
+    /// `Driver::cancel` with the token of `opts` stops it on the server.
+    async fn query(&mut self, sql: &str, opts: QueryOpts, out: tokio::sync::mpsc::Sender<Batch>) -> Result<()>;
     /// Rolls back anything left open. Dropping without this is allowed but cannot clean up as well.
     async fn finish(self: Box<Self>) -> Result<()>;
 }

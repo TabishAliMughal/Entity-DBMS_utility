@@ -3,7 +3,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{all, count, drain, scratch, table};
+use common::{all, batches, count, drain, scratch, table};
 use sqv_core::conformance::{Sample, run};
 use sqv_core::*;
 use sqv_drivers::SqliteDriver;
@@ -234,4 +234,36 @@ async fn files_open_create_and_read_only() {
     let junk = scratch("junk.db");
     std::fs::write(&junk, vec![b'x'; 4096]).unwrap();
     assert!(SqliteDriver::open(&junk, false, false, WAIT).await.is_err());
+}
+
+#[tokio::test]
+async fn a_session_keeps_its_transaction_and_reports_batches() {
+    let path = scratch("session.db");
+    let db = open(&path).await;
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)").await.unwrap();
+    let mut session = db.session().await.unwrap();
+    session.execute("BEGIN").await.unwrap();
+    let insert = "INSERT INTO t (name) VALUES ('a'), ('b'), ('c')";
+    assert!(matches!(batches(&mut *session, insert).await[..], [Batch::Affected(3)]));
+    let got = batches(&mut *session, "SELECT * FROM t").await;
+    assert!(matches!(&got[..], [Batch::Columns(c), Batch::Rows(a), Batch::Rows(b)] if c.len() == 2 && a.len() == 2 && b.len() == 1));
+    assert!(matches!(batches(&mut *session, "SELECT * FROM t WHERE id < 0").await[..], [Batch::Columns(_)]));
+    // Not committed: invisible to the pool.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM t").await, 0);
+    session.execute("COMMIT").await.unwrap();
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM t").await, 3);
+
+    let token = CancelToken::new();
+    let endless = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT COUNT(*) FROM r";
+    let (out, _in) = tokio::sync::mpsc::channel(1);
+    let opts = QueryOpts { chunk_rows: 1, cancel: token.clone() };
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        db.cancel(&token).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(session.query(endless, opts, out), stop);
+    assert!(matches!(result, Err(DbError::Cancelled)), "{result:?}");
+    // The connection is usable afterwards.
+    assert_eq!(batches(&mut *session, "SELECT 1").await.len(), 2);
+    session.finish().await.unwrap();
 }

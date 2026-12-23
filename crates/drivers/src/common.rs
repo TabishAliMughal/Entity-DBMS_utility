@@ -197,3 +197,65 @@ macro_rules! row_stream {
     }};
 }
 pub(crate) use row_stream;
+
+/// The body of `Session::query`: like `row_stream!`, but on a connection the caller keeps.
+macro_rules! session_query {
+    ($conn:expr, $sql:expr, $opts:expr, $out:expr, $columns:path, $decode:path) => {{
+        use futures_util::TryStreamExt as _;
+        use sqlx::{Either, Executor as _, Row as _, SqlSafeStr as _, Statement as _};
+        use sqv_core::{Batch, DbError};
+
+        let size = $opts.chunk_rows.max(1);
+        let cancel = &$opts.cancel;
+        // Only needed for a result without rows; MySQL cannot prepare every statement.
+        let prepared = (&mut **$conn)
+            .prepare(sqlx::AssertSqlSafe($sql.to_owned()).into_sql_str())
+            .await
+            .map(|statement| $columns(statement.columns()));
+        let mut columns_sent = false;
+        let mut affected = 0;
+        let mut chunk = Vec::with_capacity(size.min(1000));
+        {
+            let mut items = sqlx::raw_sql(sqlx::AssertSqlSafe($sql.to_owned())).fetch_many(&mut **$conn);
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(DbError::Cancelled);
+                }
+                match items.try_next().await.map_err($crate::common::map_err)? {
+                    Some(Either::Left(done)) => affected += done.rows_affected(),
+                    Some(Either::Right(row)) => {
+                        if !columns_sent {
+                            columns_sent = true;
+                            if $out.send(Batch::Columns($columns(row.columns()))).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        chunk.push($decode(&row)?);
+                        if chunk.len() >= size {
+                            let full = std::mem::replace(&mut chunk, Vec::with_capacity(size.min(1000)));
+                            if $out.send(Batch::Rows(full)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        // Some servers end a killed query as if it had finished.
+        if cancel.is_cancelled() {
+            return Err(DbError::Cancelled);
+        }
+        // A closed receiver means nobody wants the rest.
+        if !chunk.is_empty() {
+            let _ = $out.send(Batch::Rows(chunk)).await;
+        } else if !columns_sent {
+            let _ = match prepared {
+                Ok(columns) if !columns.is_empty() => $out.send(Batch::Columns(columns)).await,
+                _ => $out.send(Batch::Affected(affected)).await,
+            };
+        }
+        Ok(())
+    }};
+}
+pub(crate) use session_query;

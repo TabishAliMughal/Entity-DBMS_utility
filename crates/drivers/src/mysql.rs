@@ -9,13 +9,15 @@ use sqlx::pool::PoolConnection;
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, MySql, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
 };
+use tokio::sync::mpsc;
 use sqv_core::{
+    Batch,
     Admin, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
     ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
     Row, Schema, Scope, ServerInfo, Session, StatKind, Table, Value, View,
 };
 
-use crate::common::{Lease, Sessions, flag, map_err, number, opt, row_stream, text, text_or_bytes};
+use crate::common::{Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes};
 
 const D: Dialect = Dialect::MySql;
 const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
@@ -40,7 +42,7 @@ impl MySqlDriver {
             })?;
         }
         sqlx::Connection::close(first).await.map_err(map_err)?;
-        let mut pool = MySqlPoolOptions::new().max_connections(5).acquire_timeout(timeout);
+        let mut pool = MySqlPoolOptions::new().max_connections(16).acquire_timeout(timeout);
         if read_only {
             pool = pool.after_connect(|conn, _| {
                 Box::pin(async move { sqlx::raw_sql(READ_ONLY).execute(conn).await.map(drop) })
@@ -175,12 +177,23 @@ fn default_sql(mariadb: bool, value: Option<String>, extra: &str, data_type: &st
     }
 }
 
-struct MySqlSession(PoolConnection<MySql>);
+struct MySqlSession {
+    conn: PoolConnection<MySql>,
+    /// Server session id, for cancel.
+    id: String,
+    running: Sessions,
+}
 
 #[async_trait]
 impl Session for MySqlSession {
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
-        Ok(ExecResult { rows_affected: run(&mut self.0, sql).await? })
+        Ok(ExecResult { rows_affected: run(&mut self.conn, sql).await? })
+    }
+
+    async fn query(&mut self, sql: &str, opts: QueryOpts, out: mpsc::Sender<Batch>) -> Result<()> {
+        let _running = self.running.start(opts.cancel.id(), self.id.clone());
+        let conn = &mut self.conn;
+        session_query!(conn, sql, opts, out, result_columns, decode)
     }
 
     async fn finish(self: Box<Self>) -> Result<()> {
@@ -419,7 +432,9 @@ impl Driver for MySqlDriver {
         let mut conn = self.conn().await?;
         // Session settings made by the script must not reach other queries.
         conn.close_on_drop();
-        Ok(Box::new(MySqlSession(conn)))
+        let id = sqlx::raw_sql("SELECT CONNECTION_ID()").fetch_one(&mut *conn).await.map_err(map_err)?;
+        let id = text(&decode(&id)?, 0);
+        Ok(Box::new(MySqlSession { conn, id, running: self.sessions.clone() }))
     }
 
     async fn explain(&self, _sql: &str) -> Result<Plan> {

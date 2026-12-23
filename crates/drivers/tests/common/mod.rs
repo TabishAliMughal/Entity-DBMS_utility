@@ -41,3 +41,19 @@ pub fn table<'a>(catalog: &'a Catalog, name: &str) -> &'a Table {
         .find(|t| t.name.eq_ignore_ascii_case(name))
         .unwrap_or_else(|| panic!("no table {name}"))
 }
+
+/// Everything a session query sends, in chunks of two rows.
+pub async fn batches(session: &mut dyn Session, sql: &str) -> Vec<Batch> {
+    let (out, mut incoming) = tokio::sync::mpsc::channel(1);
+    let opts = QueryOpts { chunk_rows: 2, ..Default::default() };
+    let collect = async {
+        let mut got = Vec::new();
+        while let Some(batch) = incoming.recv().await {
+            got.push(batch);
+        }
+        got
+    };
+    let (result, got) = tokio::join!(session.query(sql, opts, out), collect);
+    result.unwrap();
+    got
+}

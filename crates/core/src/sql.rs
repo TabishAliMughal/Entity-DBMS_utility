@@ -129,9 +129,80 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
     out
 }
 
+/// The statements of `script` with the byte offset at which each one starts.
+pub fn statements(d: Dialect, script: &str) -> Vec<(usize, String)> {
+    let mut from = 0;
+    split(d, script)
+        .into_iter()
+        .map(|statement| {
+            // Statements are trimmed slices of the script, in order.
+            let start = script[from..].find(&statement).map_or(from, |n| from + n);
+            from = start + statement.len();
+            (start, statement)
+        })
+        .collect()
+}
+
+/// The statement the cursor at byte `cursor` belongs to: the last one that starts before it, so that
+/// the position after the terminator still counts. A following line starts the next statement.
+pub fn statement_at(d: Dialect, script: &str, cursor: usize) -> Option<(usize, String)> {
+    let all = statements(d, script);
+    let line_of = |at: usize| script.as_bytes()[..at.min(script.len())].iter().filter(|&&b| b == b'\n').count();
+    let next = all.iter().position(|(start, _)| *start > cursor).unwrap_or(all.len());
+    if let (Some((start, _)), Some(previous)) = (all.get(next), next.checked_sub(1).and_then(|i| all.get(i))) {
+        let previous_end = line_of(previous.0 + previous.1.len());
+        if line_of(cursor) == line_of(*start) && line_of(cursor) != previous_end {
+            return all.into_iter().nth(next);
+        }
+    }
+    all.into_iter().nth(next.saturating_sub(1))
+}
+
+/// The first word of a statement, upper case, after comments and opening parentheses.
+pub fn first_word(mut statement: &str) -> String {
+    loop {
+        statement = statement.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        statement = if let Some(rest) = statement.strip_prefix("--") {
+            rest.split_once('\n').map_or("", |(_, rest)| rest)
+        } else if let Some(rest) = statement.strip_prefix("/*") {
+            rest.split_once("*/").map_or("", |(_, rest)| rest)
+        } else {
+            break;
+        };
+    }
+    statement.chars().take_while(char::is_ascii_alphabetic).collect::<String>().to_ascii_uppercase()
+}
+
+/// Whether the editor may send this on a read-only connection. The session itself is read-only too;
+/// this keeps a statement from switching that back.
+pub fn read_only_allows(statement: &str) -> bool {
+    let reads = ["SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "WITH", "VALUES", "TABLE", "PRAGMA", "USE"];
+    let lower = statement.to_ascii_lowercase();
+    reads.contains(&first_word(statement).as_str()) && !lower.contains("set_config")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cursor_picks_its_statement() {
+        let script = "SELECT 1; SELECT 2;\n\n  SELECT 3;";
+        let at = |c| statement_at(Dialect::Sqlite, script, c).unwrap().1;
+        assert_eq!([at(0), at(9), at(12), at(20), at(22), at(31)], ["SELECT 1", "SELECT 1", "SELECT 2", "SELECT 2", "SELECT 3", "SELECT 3"]);
+        assert_eq!(statements(Dialect::Sqlite, script)[2].0, 23);
+        assert_eq!(statement_at(Dialect::Sqlite, "  ", 0), None);
+    }
+
+    #[test]
+    fn read_only_connections_take_only_reads() {
+        for ok in ["select 1", "-- x\n/* y */ (SELECT 1)", "with a as (select 1) select * from a", "SHOW TABLES"] {
+            assert!(read_only_allows(ok), "{ok}");
+        }
+        for bad in ["SET SESSION transaction_read_only = 0", "delete from t", "BEGIN", "select set_config('a','b',false)"] {
+            assert!(!read_only_allows(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn terminators_inside_quotes_comments_and_bodies_do_not_split() {
