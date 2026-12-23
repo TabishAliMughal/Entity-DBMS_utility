@@ -9,13 +9,12 @@ use sqlx::pool::PoolConnection;
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, MySql, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
 };
-use tokio::sync::mpsc;
 use sqv_core::{
-    Batch,
-    Admin, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
-    ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
-    Row, Schema, Scope, ServerInfo, Session, StatKind, Table, Value, View,
+    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
+    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
+    ResultColumn, Routine, Row, Schema, Scope, ServerInfo, Session, StatKind, Table, Value, View,
 };
+use tokio::sync::mpsc;
 
 use crate::common::{Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes};
 

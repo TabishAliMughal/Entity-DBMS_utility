@@ -226,7 +226,13 @@ macro_rules! session_query {
                     Some(Either::Right(row)) => {
                         if !columns_sent {
                             columns_sent = true;
-                            if $out.send(Batch::Columns($columns(row.columns()))).await.is_err() {
+                            // The prepared statement knows the declared types; a cached one can be stale.
+                            let actual = $columns(row.columns());
+                            let columns = match &prepared {
+                                Ok(p) if p.iter().map(|c| &c.name).eq(actual.iter().map(|c| &c.name)) => p.clone(),
+                                _ => actual,
+                            };
+                            if $out.send(Batch::Columns(columns)).await.is_err() {
                                 return Ok(());
                             }
                         }

@@ -9,15 +9,16 @@ use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, Postgres, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
 };
-use tokio::sync::mpsc;
 use sqv_core::{
-    Batch,
-    Admin, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
-    ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
-    Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
+    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
+    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
+    ResultColumn, Routine, Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
 };
+use tokio::sync::mpsc;
 
-use crate::common::{self, Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes};
+use crate::common::{
+    self, Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes,
+};
 
 const D: Dialect = Dialect::Postgres;
 

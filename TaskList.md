@@ -46,7 +46,7 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 27. [ ] Join-path finder and visual join query builder logic. **Depends on:** 25.
 
 ## App shell and UI
-28. [ ] App shell: window, theme system (dark first from the sampled tokens, then light), tab strip, nav bar, sidebar, status bar, inspector, command palette, settings storage, session restore. **Depends on:** 3, 1.
+28. [x] App shell: window, theme system (dark first from the sampled tokens, then light), tab strip, nav bar, sidebar, status bar, inspector, command palette, settings storage, session restore. **Depends on:** 3, 1.
 29. [ ] Light theme (sampled values in `docs/PRD.md` 7.2), Mica background material option and accent choice (Windows colour, presets, custom). **Depends on:** 28.
 30. [ ] Home page (recent connections, database cards, recent items). **Depends on:** 28.
 31. [ ] Connection manager UI: engine picker, profile editor per connection type (host, file, HTTP/cloud, ODBC), TLS and SSH fields, test, groups, colour tags, Workbench `connections.xml` import. **Depends on:** 21, 28.

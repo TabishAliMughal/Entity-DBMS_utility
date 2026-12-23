@@ -5,7 +5,7 @@ mod common;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use common::{all, count, drain, table};
+use common::{all, batches, count, drain, table};
 use sqlx::postgres::PgConnectOptions;
 use sqv_core::conformance::{Sample, run};
 use sqv_core::*;
@@ -104,4 +104,35 @@ async fn server() {
     assert!(db.apply(&statements).await.is_err());
     let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
+}
+
+#[tokio::test]
+async fn a_session_keeps_its_transaction_and_can_be_cancelled() {
+    let Ok(url) = std::env::var("SQV_PG_URL") else { return };
+    let options = PgConnectOptions::from_str(&url).unwrap();
+    let db = PostgresDriver::connect(options, "127.0.0.1", Duration::from_secs(60)).await.unwrap();
+    let mut session = db.session().await.unwrap();
+    // A temporary table is only visible to the connection that made it.
+    session.execute("CREATE TEMPORARY TABLE sqv_session (n int)").await.unwrap();
+    session.execute("BEGIN").await.unwrap();
+    let insert = "INSERT INTO sqv_session VALUES (1), (2), (3)";
+    assert!(matches!(batches(&mut *session, insert).await[..], [Batch::Affected(3)]));
+    let got = batches(&mut *session, "SELECT n FROM sqv_session").await;
+    assert!(matches!(&got[..], [Batch::Columns(_), Batch::Rows(a), Batch::Rows(b)] if a.len() == 2 && b.len() == 1));
+    let empty = batches(&mut *session, "SELECT n FROM sqv_session WHERE n < 0").await;
+    assert!(matches!(&empty[..], [Batch::Columns(c)] if c.len() == 1), "{empty:?}");
+    session.execute("ROLLBACK").await.unwrap();
+
+    let token = CancelToken::new();
+    let (out, _incoming) = tokio::sync::mpsc::channel(4);
+    let started = Instant::now();
+    let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        db.cancel(&token).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(session.query("SELECT pg_sleep(30)", opts, out), stop);
+    assert!(matches!(result, Err(DbError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(batches(&mut *session, "SELECT 1").await.len(), 2);
 }

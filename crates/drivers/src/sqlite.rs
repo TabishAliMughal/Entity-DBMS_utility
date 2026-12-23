@@ -8,13 +8,12 @@ use async_trait::async_trait;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column as _, Executor, Row as _, SqlSafeStr, Sqlite, Statement, TypeInfo, ValueRef};
-use tokio::sync::mpsc;
 use sqv_core::{
-    Batch,
-    Admin, CancelToken, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction, ForeignKey,
-    Index, IndexColumn, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Row, Schema, Scope, ServerInfo,
-    Session, StatKind, Table, Value, View,
+    Admin, Batch, CancelToken, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
+    ForeignKey, Index, IndexColumn, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Row, Schema, Scope,
+    ServerInfo, Session, StatKind, Table, Value, View,
 };
+use tokio::sync::mpsc;
 
 use crate::common::{self, Lease, flag, map_err, number, opt, row_stream, session_query, text};
 use crate::sqlite_ddl;

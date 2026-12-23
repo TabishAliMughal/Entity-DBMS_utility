@@ -189,7 +189,10 @@ mod tests {
     fn the_cursor_picks_its_statement() {
         let script = "SELECT 1; SELECT 2;\n\n  SELECT 3;";
         let at = |c| statement_at(Dialect::Sqlite, script, c).unwrap().1;
-        assert_eq!([at(0), at(9), at(12), at(20), at(22), at(31)], ["SELECT 1", "SELECT 1", "SELECT 2", "SELECT 2", "SELECT 3", "SELECT 3"]);
+        assert_eq!(
+            [at(0), at(9), at(12), at(20), at(22), at(31)],
+            ["SELECT 1", "SELECT 1", "SELECT 2", "SELECT 2", "SELECT 3", "SELECT 3"]
+        );
         assert_eq!(statements(Dialect::Sqlite, script)[2].0, 23);
         assert_eq!(statement_at(Dialect::Sqlite, "  ", 0), None);
     }
@@ -199,7 +202,9 @@ mod tests {
         for ok in ["select 1", "-- x\n/* y */ (SELECT 1)", "with a as (select 1) select * from a", "SHOW TABLES"] {
             assert!(read_only_allows(ok), "{ok}");
         }
-        for bad in ["SET SESSION transaction_read_only = 0", "delete from t", "BEGIN", "select set_config('a','b',false)"] {
+        for bad in
+            ["SET SESSION transaction_read_only = 0", "delete from t", "BEGIN", "select set_config('a','b',false)"]
+        {
             assert!(!read_only_allows(bad), "{bad}");
         }
     }

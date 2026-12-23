@@ -1,0 +1,80 @@
+//! The colours of `docs/PRD.md` section 7.2 on top of the component themes.
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::*;
+
+pub fn apply(dark: bool, cx: &mut App) {
+    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    let c = |hex: u32| -> Hsla { rgb(hex).into() };
+    let pick = |d: u32, l: u32| c(if dark { d } else { l });
+    let chrome = pick(0x202020, 0xf3f3f3);
+    let panel = pick(0x1b1b1b, 0xf9f9f9);
+    let card = pick(0x262626, 0xf0f0f0);
+    let border = pick(0x373737, 0xe4e4e4);
+    let selected = pick(0x343434, 0xe4e4e4);
+    let tab = pick(0x2d2d2d, 0xfbfbfb);
+    let accent = pick(0x4cc2ff, 0x0067c0);
+    let on_accent = pick(0x101010, 0xffffff);
+    let text = pick(0xf2f2f2, 0x171717);
+    let muted = pick(0x9a9a9a, 0x5b5b5b);
+    Theme::update(cx, |theme| {
+        theme.font_family = "Segoe UI".into();
+        theme.mono_font_family = "Cascadia Mono".into();
+        theme.radius = px(6.);
+        let t = &mut theme.colors;
+        t.background = panel;
+        t.foreground = text;
+        t.muted = card;
+        t.muted_foreground = muted;
+        t.border = border;
+        t.input = border;
+        t.popover = card;
+        t.popover_foreground = text;
+        t.title_bar = chrome;
+        t.title_bar_border = chrome;
+        t.status_bar = chrome;
+        t.status_bar_border = border;
+        t.sidebar = chrome;
+        t.sidebar_foreground = text;
+        t.sidebar_border = border;
+        t.sidebar_accent = selected;
+        t.sidebar_accent_foreground = text;
+        t.tab_bar = chrome;
+        t.tab = chrome;
+        t.tab_active = tab;
+        t.tab_foreground = muted;
+        t.tab_active_foreground = text;
+        t.secondary = card;
+        t.secondary_hover = selected;
+        t.secondary_foreground = text;
+        t.accent = selected;
+        t.accent_foreground = text;
+        t.list = panel;
+        t.list_hover = card;
+        t.list_active = selected;
+        t.list_active_border = accent;
+        t.list_head = panel;
+        t.table = panel;
+        t.table_head = panel;
+        t.table_head_foreground = muted;
+        t.table_even = panel;
+        t.table_hover = card;
+        // Drawn over the cell, so it must let the text through.
+        t.table_active = accent.opacity(0.14);
+        t.table_active_border = accent;
+        t.table_row_border = card;
+        t.primary = accent;
+        t.primary_hover = accent.opacity(0.9);
+        t.primary_active = accent.opacity(0.8);
+        t.primary_foreground = on_accent;
+        t.button_primary = accent;
+        t.button_primary_hover = accent.opacity(0.9);
+        t.button_primary_active = accent.opacity(0.8);
+        t.button_primary_foreground = on_accent;
+        t.ring = accent;
+        t.caret = accent;
+        t.link = accent;
+        t.selection = accent.opacity(0.3);
+        t.danger = pick(0xff99a4, 0xc42b1c);
+    });
+}

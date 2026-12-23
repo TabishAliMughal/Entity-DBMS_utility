@@ -246,7 +246,9 @@ async fn a_session_keeps_its_transaction_and_reports_batches() {
     let insert = "INSERT INTO t (name) VALUES ('a'), ('b'), ('c')";
     assert!(matches!(batches(&mut *session, insert).await[..], [Batch::Affected(3)]));
     let got = batches(&mut *session, "SELECT * FROM t").await;
-    assert!(matches!(&got[..], [Batch::Columns(c), Batch::Rows(a), Batch::Rows(b)] if c.len() == 2 && a.len() == 2 && b.len() == 1));
+    assert!(
+        matches!(&got[..], [Batch::Columns(c), Batch::Rows(a), Batch::Rows(b)] if c.len() == 2 && a.len() == 2 && b.len() == 1)
+    );
     assert!(matches!(batches(&mut *session, "SELECT * FROM t WHERE id < 0").await[..], [Batch::Columns(_)]));
     // Not committed: invisible to the pool.
     assert_eq!(count(&db, "SELECT COUNT(*) FROM t").await, 0);

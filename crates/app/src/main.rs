@@ -1,20 +1,43 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui_kit::component::label::Label;
+mod connection;
+mod data;
+mod grid;
+mod objects;
+mod query;
+mod shell;
+mod theme;
+
+use std::sync::OnceLock;
+
+use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::*;
 
-struct Shell;
+/// The drivers need tokio; GPUI runs its own executor and awaits their tasks.
+pub fn rt() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    // Failing to start threads leaves nothing to run the app with.
+    #[allow(clippy::expect_used)]
+    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("cannot start the async runtime"))
+}
 
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().flex().items_center().justify_center().child(Label::new("Entity SQL Viewer"))
-    }
+pub fn icon(name: &str) -> Icon {
+    Icon::empty().path(format!("icons/{name}.svg"))
 }
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+    // Pools spawn their cleanup when they are dropped, which can happen on the UI thread.
+    let _runtime = rt().enter();
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Shell)).detach_and_log_err(cx);
+        shell::bind_keys(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
+            window_min_size: Some(size(px(900.), px(560.))),
+            ..TitleBar::window_options()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| shell::Shell::new(window, cx)))
+            .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

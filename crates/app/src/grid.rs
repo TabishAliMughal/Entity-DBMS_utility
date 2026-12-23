@@ -1,0 +1,272 @@
+//! A loaded result: what the grid shows of it, and how it is copied.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use sqv_core::transfer::{literal, plain};
+use sqv_core::{Dialect, ResultColumn, Row, Value};
+
+/// Longest text a cell draws; the inspector shows the whole value.
+const CELL: usize = 200;
+
+actions!(grid, [CopyCell, CopyRow, CopyRowJson, CopyRowInsert, CopyAll]);
+
+#[derive(Default)]
+pub struct Data {
+    pub columns: Vec<ResultColumn>,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Default)]
+pub struct Grid {
+    pub data: Arc<Data>,
+    /// Shown rows, as indexes into `data.rows`, after filter and sort.
+    pub view: Vec<usize>,
+    widths: Vec<f32>,
+    sorted: Option<(usize, bool)>,
+    filter: String,
+}
+
+impl Grid {
+    pub fn set(&mut self, data: Arc<Data>) {
+        self.widths = data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let longest =
+                    data.rows.iter().take(100).filter_map(|r| r.get(i)).map(|v| show(v).chars().count()).max();
+                let chars = longest.unwrap_or(0).max(column.name.chars().count() + 3).clamp(6, 48);
+                chars as f32 * 7.5 + 24.
+            })
+            .collect();
+        self.data = data;
+        self.sorted = None;
+        self.refresh_view();
+    }
+
+    pub fn set_filter(&mut self, filter: &str) {
+        self.filter = filter.to_lowercase();
+        self.refresh_view();
+    }
+
+    fn refresh_view(&mut self) {
+        let filter = &self.filter;
+        let rows = &self.data.rows;
+        self.view = (0..rows.len())
+            .filter(|&i| {
+                filter.is_empty() || rows[i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(filter)))
+            })
+            .collect();
+        if let Some((column, descending)) = self.sorted {
+            self.view.sort_by(|&a, &b| {
+                let order = compare(rows[a].get(column), rows[b].get(column));
+                if descending { order.reverse() } else { order }
+            });
+        }
+    }
+
+    pub fn value(&self, row: usize, column: usize) -> Option<&Value> {
+        self.data.rows.get(*self.view.get(row)?)?.get(column)
+    }
+
+    fn row(&self, row: usize) -> Option<&Row> {
+        self.data.rows.get(*self.view.get(row)?)
+    }
+
+    /// Tab separated, as spreadsheets paste it.
+    pub fn row_tsv(&self, row: usize) -> Option<String> {
+        Some(self.row(row)?.iter().map(tsv).collect::<Vec<_>>().join("\t"))
+    }
+
+    pub fn all_tsv(&self) -> String {
+        let mut out = self.data.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join("\t");
+        for row in (0..self.view.len()).filter_map(|i| self.row_tsv(i)) {
+            out.push('\n');
+            out.push_str(&row);
+        }
+        out
+    }
+
+    pub fn row_json(&self, row: usize) -> Option<String> {
+        let object: serde_json::Map<String, serde_json::Value> = self
+            .data
+            .columns
+            .iter()
+            .zip(self.row(row)?)
+            .map(|(column, value)| {
+                let json = match value {
+                    Value::Null => serde_json::Value::Null,
+                    Value::Bool(v) => (*v).into(),
+                    Value::Int(v) => (*v).into(),
+                    Value::UInt(v) => (*v).into(),
+                    Value::Float(v) => (*v).into(),
+                    Value::Json(v) => serde_json::from_str(v).unwrap_or_else(|_| v.as_str().into()),
+                    other => plain(other).into(),
+                };
+                (column.name.clone(), json)
+            })
+            .collect();
+        serde_json::to_string(&object).ok()
+    }
+
+    /// The table name is left as a placeholder: a result does not know where it came from.
+    pub fn row_insert(&self, row: usize, dialect: Dialect) -> Option<String> {
+        let values: Vec<String> = self.row(row)?.iter().map(|v| literal(dialect, v)).collect();
+        let columns: Vec<String> = self.data.columns.iter().map(|c| dialect.quote(&c.name)).collect();
+        Some(format!("INSERT INTO table_name ({}) VALUES ({});", columns.join(", "), values.join(", ")))
+    }
+}
+
+fn tsv(value: &Value) -> String {
+    plain(value).unwrap_or_default().replace(['\t', '\r', '\n'], " ")
+}
+
+/// The one-line text of a cell.
+fn show(value: &Value) -> String {
+    let Some(text) = plain(value) else { return "NULL".into() };
+    let mut short: String = text.chars().take(CELL).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(v) => Some(*v as f64),
+        Value::UInt(v) => Some(*v as f64),
+        Value::Float(v) => Some(*v),
+        Value::Decimal(v) => v.parse().ok(),
+        Value::Bool(v) => Some(f64::from(u8::from(*v))),
+        _ => None,
+    }
+}
+
+/// NULL first, numbers by value, everything else by text.
+fn compare(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    let (Some(a), Some(b)) = (a, b) else { return Ordering::Equal };
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        _ => match (number(a), number(b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            _ => plain(a).cmp(&plain(b)),
+        },
+    }
+}
+
+impl TableDelegate for Grid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.data.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.view.len()
+    }
+
+    fn column(&self, i: usize, _: &App) -> Column {
+        let column = &self.data.columns[i];
+        let mut shown = Column::new(format!("c{i}"), column.name.clone())
+            .width(px(self.widths.get(i).copied().unwrap_or(120.)))
+            .sortable();
+        shown = match self.sorted {
+            Some((c, false)) if c == i => shown.ascending(),
+            Some((c, true)) if c == i => shown.descending(),
+            _ => shown,
+        };
+        if self.data.rows.first().and_then(|r| r.get(i)).and_then(number).is_some() {
+            shown = shown.text_right();
+        }
+        shown
+    }
+
+    fn perform_sort(&mut self, column: usize, sort: ColumnSort, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        self.sorted = match sort {
+            ColumnSort::Ascending => Some((column, false)),
+            ColumnSort::Descending => Some((column, true)),
+            ColumnSort::Default => None,
+        };
+        self.refresh_view();
+        cx.notify();
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        column: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let value = self.value(row, column);
+        let null = matches!(value, Some(Value::Null));
+        div()
+            .truncate()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(px(12.5))
+            .when(null, |cell| cell.italic().text_color(cx.theme().muted_foreground))
+            .child(value.map(show).unwrap_or_default())
+    }
+
+    fn context_menu(
+        &mut self,
+        _: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        menu.menu("Copy cell", Box::new(CopyCell))
+            .menu("Copy row", Box::new(CopyRow))
+            .menu("Copy row as JSON", Box::new(CopyRowJson))
+            .menu("Copy row as INSERT", Box::new(CopyRowInsert))
+            .separator()
+            .menu("Copy all rows", Box::new(CopyAll))
+    }
+
+    fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
+        self.value(row, column).map(show).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
+    use std::sync::Arc;
+
+    use sqv_core::{Dialect, ResultColumn, Value};
+
+    use super::{Data, Grid};
+
+    #[test]
+    fn filter_sort_and_copy() {
+        let column = |name: &str| ResultColumn { name: name.into(), data_type: String::new() };
+        let data = Data {
+            columns: vec![column("id"), column("name")],
+            rows: vec![
+                vec![Value::Int(10), Value::Text("b\tx".into())],
+                vec![Value::Int(9), Value::Null],
+                vec![Value::Int(100), Value::Text("Box".into())],
+            ],
+        };
+        let mut grid = Grid::default();
+        grid.set(Arc::new(data));
+        assert_eq!(grid.view, [0, 1, 2]);
+        grid.sorted = Some((0, false));
+        grid.set_filter("B");
+        assert_eq!(grid.view, [0, 2]);
+        grid.set_filter("");
+        assert_eq!(grid.view, [1, 0, 2]);
+        assert_eq!(grid.row_tsv(1).unwrap(), "10\tb x");
+        assert_eq!(grid.row_json(0).unwrap(), r#"{"id":9,"name":null}"#);
+        assert_eq!(
+            grid.row_insert(0, Dialect::Sqlite).unwrap(),
+            r#"INSERT INTO table_name ("id", "name") VALUES (9, NULL);"#
+        );
+    }
+}
