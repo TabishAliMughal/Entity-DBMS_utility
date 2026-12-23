@@ -96,9 +96,7 @@ async fn server() {
     };
     let (outcome, ()) = tokio::join!(drain(slow), cancel);
     assert!(matches!(outcome, Err(DbError::Cancelled)), "{outcome:?}");
-    if db.kind() != Engine::CockroachDb {
-        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
-    }
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 
     // A failed change leaves nothing behind.
     db.execute("DROP TABLE IF EXISTS sqv_apply").await.unwrap();

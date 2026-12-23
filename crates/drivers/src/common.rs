@@ -127,20 +127,20 @@ impl<DB: Database> Drop for Lease<DB> {
 
 /// Server session id of every running query, by cancel token.
 #[derive(Clone, Default)]
-pub(crate) struct Sessions(Arc<Mutex<HashMap<u64, u64>>>);
+pub(crate) struct Sessions(Arc<Mutex<HashMap<u64, String>>>);
 
 impl Sessions {
-    fn map(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
+    fn map(&self) -> MutexGuard<'_, HashMap<u64, String>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn start(&self, token: u64, session: u64) -> Running {
+    pub fn start(&self, token: u64, session: String) -> Running {
         self.map().insert(token, session);
         Running { sessions: self.clone(), token }
     }
 
-    pub fn session(&self, token: u64) -> Option<u64> {
-        self.map().get(&token).copied()
+    pub fn session(&self, token: u64) -> Option<String> {
+        self.map().get(&token).cloned()
     }
 }
 

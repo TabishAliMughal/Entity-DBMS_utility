@@ -482,8 +482,10 @@ impl Driver for PostgresDriver {
 
     async fn query(&self, sql: &str, opts: QueryOpts) -> Result<QueryResult> {
         let mut conn = self.conn().await?;
-        let session = fetch_on(&mut conn, "SELECT pg_backend_pid()").await?;
-        let session = session.rows.first().and_then(|r| number(r, 0)).unwrap_or_default();
+        // CockroachDB names sessions differently and has no `pg_cancel_backend`.
+        let identify = if self.engine == Engine::CockroachDb { "SHOW session_id" } else { "SELECT pg_backend_pid()" };
+        let session = fetch_on(&mut conn, identify).await?;
+        let session = session.rows.first().map(|r| text(r, 0)).unwrap_or_default();
         let statement = (&mut *conn).prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await.map_err(map_err)?;
         let columns = result_columns(statement.columns());
         drop(statement);
@@ -499,6 +501,12 @@ impl Driver for PostgresDriver {
     async fn apply(&self, statements: &[String]) -> Result<()> {
         let mut conn = self.conn().await?;
         let statements = statements.to_vec();
+        // CockroachDB would otherwise commit before every schema change and nothing could be rolled back.
+        if self.engine == Engine::CockroachDb {
+            conn.close_on_drop();
+            // Versions without the setting are transactional already.
+            let _ = run(&mut conn, "SET autocommit_before_ddl = off").await;
+        }
         // A task of its own, so that a dropped caller cannot leave the transaction open.
         let task = tokio::spawn(async move {
             run(&mut conn, "BEGIN").await?;
@@ -606,11 +614,39 @@ impl Driver for PostgresDriver {
     async fn cancel(&self, token: &CancelToken) -> Result<()> {
         token.mark_cancelled();
         if let Some(session) = self.sessions.session(token.id()) {
-            // CockroachDB session ids do not work with this; its stream stops at the next chunk.
-            if self.engine != Engine::CockroachDb {
-                self.scalar(&format!("SELECT pg_cancel_backend({session})")).await?;
-            }
+            let stop = if self.engine == Engine::CockroachDb {
+                format!(
+                    "CANCEL QUERIES IF EXISTS SELECT query_id FROM [SHOW CLUSTER QUERIES] WHERE session_id = {}",
+                    D.literal(&session)
+                )
+            } else {
+                format!("SELECT pg_cancel_backend({})", D.literal(&session))
+            };
+            run(&mut self.conn().await?, &stop).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    /// The Redshift catalog path, run against PostgreSQL holding the sample schema (`SQV_PG_URL`).
+    #[tokio::test]
+    async fn information_schema_catalog() {
+        let Ok(url) = std::env::var("SQV_PG_URL") else { return };
+        let options = PgConnectOptions::from_str(&url).unwrap();
+        let db = PostgresDriver::connect(options, "127.0.0.1", Duration::from_secs(60)).await.unwrap();
+        let scope = Scope { database: None, schema: Some("public".into()) };
+        let catalog = db.standard_catalog(&scope).await.unwrap();
+        let tables = &catalog.schemas[0].tables;
+        let find = |name: &str| tables.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(find("assignment").primary_key, ["employee_id", "project_id"]);
+        assert_eq!(find("employee").foreign_keys.len(), 2);
+        assert_eq!(find("assignment_note").foreign_keys[0].ref_columns, ["employee_id", "project_id"]);
+        assert_eq!(catalog.schemas[0].views[0].columns.len(), 3);
     }
 }

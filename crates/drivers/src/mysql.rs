@@ -406,7 +406,7 @@ impl Driver for MySqlDriver {
             Err(sqlx::Error::Database(e)) if e.code().is_some_and(|c| c == "HY000") => Vec::new(),
             Err(e) => return Err(map_err(e)),
         };
-        let running = self.sessions.start(opts.cancel.id(), number(&id, 0).unwrap_or_default());
+        let running = self.sessions.start(opts.cancel.id(), text(&id, 0));
         let lease = Lease { conn, done: false, discard_unfinished: true, _running: Some(running) };
         Ok(QueryResult { columns, rows: row_stream!(lease, sql.to_owned(), opts, decode) })
     }
