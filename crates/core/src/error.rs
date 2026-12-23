@@ -1,0 +1,28 @@
+/// Driver errors. Server messages are kept verbatim.
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("cannot connect: {0}")]
+    Connect(String),
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    #[error("TLS error: {0}")]
+    Tls(String),
+    #[error("timed out: {0}")]
+    Timeout(String),
+    #[error("{message}")]
+    Syntax { message: String, line: Option<u32>, column: Option<u32> },
+    #[error("permission denied: {0}")]
+    Permission(String),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("database client library is missing; download it from {url}")]
+    ClientMissing { url: String },
+    #[error("prerequisite missing: {0}")]
+    PrerequisiteMissing(String),
+    #[error("not supported: {0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T, E = DbError> = std::result::Result<T, E>;

@@ -2,11 +2,20 @@
 
 A fast, native, all-in-one database viewer and designer for Windows, written in Rust. It reproduces the feature set of MySQL Workbench for every major SQL engine (MySQL, MariaDB, PostgreSQL, SQL Server, SQLite, Oracle, CockroachDB, ClickHouse, DuckDB, Snowflake and wire-compatible services; NoSQL excluded), with a modern UI modelled on the Rusty Files file manager (screenshots in `docs/ui-reference/`) and live diagrams and usage charts.
 
-Status: planning. No code exists yet.
+Status: early development. The core models, the driver interface and DDL generation exist; the app is an empty window and cannot connect to a database yet. Snowflake, Redshift, Azure SQL, Turso and D1 connections will be labelled "untested".
 
 Licence: MIT.
 
-Stack (planned): Rust, GPUI + gpui-component, sqlx (MySQL, PostgreSQL, SQLite families), tiberius (SQL Server), oracle, duckdb, libsql, odbc-api and reqwest (HTTP engines), tokio, keyring, russh.
+Stack: Rust, GPUI + gpui-component, sqlx (MySQL, PostgreSQL, SQLite families), tiberius (SQL Server), oracle, duckdb, libsql, odbc-api and reqwest (HTTP engines), tokio, keyring, russh.
+
+## Build and test
+Needs Rust stable (MSVC) and Visual Studio 2022 C++ tools. GPUI is large: the first build takes a long time and several GB, so you may want `CARGO_TARGET_DIR` on a roomy drive.
+```
+cargo run                       # the app
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+Test servers (Docker), sample data and DDL checks are described in [Local setup](docs/LOCAL_SETUP.md).
 
 ## Docs
 - [PRD](docs/PRD.md): scope, features, Workbench parity table, UI spec, acceptance criteria

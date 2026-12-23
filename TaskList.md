@@ -12,16 +12,16 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 
 ## Foundation
 1. [x] Planning docs, UI reference screenshots. **Done when:** README, `docs/` and `docs/ui-reference/` exist.
-2. [ ] Toolchain: install rustup + MSVC Build Tools (+ aarch64 target); confirm which gpui and gpui-component git revisions Rusty Files uses, pin them and record in `docs/ARCHITECTURE.md`. **Done when:** `cargo --version` works and pins are recorded. **Depends on:** 1.
-3. [ ] Scaffold workspace (`core`, `drivers`, `drivers-extra`, `app`), MIT `LICENSE`, release profile, rustfmt/clippy config, `.gitignore`. **Done when:** `cargo build` succeeds. **Depends on:** 2.
+2. [x] Toolchain: install rustup + MSVC Build Tools (+ aarch64 target); confirm which gpui and gpui-component git revisions Rusty Files uses, pin them and record in `docs/ARCHITECTURE.md`. **Done when:** `cargo --version` works and pins are recorded. **Depends on:** 1.
+3. [x] Scaffold workspace (`core`, `drivers`, `drivers-extra`, `app`), MIT `LICENSE`, release profile, rustfmt/clippy config, `.gitignore`. **Done when:** `cargo build` succeeds. **Depends on:** 2.
 4. [ ] `docker/compose.yml` with the test instances from `docs/LOCAL_SETUP.md` and a start/stop script. **Done when:** `docker compose up` brings up all listed images. **Depends on:** 3.
 5. [ ] Sample schema fixtures per engine family (keys, FKs, composite keys, self reference, views, routines, 100k rows) and a loader script. **Done when:** loaded into local and docker servers and a SQLite and DuckDB file. **Depends on:** 4.
 6. [ ] Confirm SQL Server TCP port on this PC (OQ1) and enable TCP if needed; record in `docs/LOCAL_SETUP.md`. **Depends on:** 1.
 
 ## Core
-7. [ ] `core` models: `Engine`, `Dialect`, `Capabilities`, `ConnectionProfile` (Host/File/Http/Odbc), `Catalog`, `Table`, `Column`, `Index`, `ForeignKey`, `Value`, `DbError`, `SchemaChange`. **Done when:** unit tests pass. **Depends on:** 3.
-8. [ ] `Driver` trait and the conformance suite skeleton (runs per engine against the features its Capabilities claim). **Depends on:** 7.
-9. [ ] DDL rendering per dialect (`SchemaChange` to SQL) with golden-file tests for every engine family. **Depends on:** 7.
+7. [x] `core` models: `Engine`, `Dialect`, `Capabilities`, `ConnectionProfile` (Host/File/Http/Odbc), `Catalog`, `Table`, `Column`, `Index`, `ForeignKey`, `Value`, `DbError`, `SchemaChange`. **Done when:** unit tests pass. **Depends on:** 3.
+8. [x] `Driver` trait and the conformance suite skeleton (runs per engine against the features its Capabilities claim). **Depends on:** 7.
+9. [x] DDL rendering per dialect (`SchemaChange` to SQL) with golden-file tests for every engine family. **Depends on:** 7.
 10. [ ] Import/export engine: CSV, TSV, JSON, SQL INSERT, optional XLSX, dump/restore script runner. **Depends on:** 8.
 
 ## Drivers (one task per engine or family)

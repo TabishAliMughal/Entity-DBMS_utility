@@ -1,0 +1,16 @@
+[package]
+name = "sqv-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "entity-sql-viewer"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+
+[lints]
+workspace = true

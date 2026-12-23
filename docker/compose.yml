@@ -1,0 +1,110 @@
+# Throwaway test servers for integration tests. Use docker/test-db.ps1, which sets SQV_DB_PASSWORD.
+# Ports are bound to 127.0.0.1 and differ from the usual ones so local services are never touched.
+name: sqv-test
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SQV_DB_PASSWORD:?run docker/test-db.ps1}
+      MYSQL_DATABASE: sqv_sample
+    ports: ["127.0.0.1:33061:3306"]
+    healthcheck:
+      # TCP, so that the temporary bootstrap server (socket only) is not reported healthy.
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql -h127.0.0.1 -uroot -e 'SELECT 1'"]
+      interval: 5s
+      # First start initialises the data files, which takes minutes on a busy machine.
+      start_period: 15m
+      retries: 60
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: ${SQV_DB_PASSWORD}
+      MARIADB_DATABASE: sqv_sample
+    ports: ["127.0.0.1:33062:3306"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      start_period: 15m
+      retries: 60
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${SQV_DB_PASSWORD}
+      POSTGRES_DB: sqv_sample
+    ports: ["127.0.0.1:54320:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 5s
+      start_period: 15m
+      retries: 60
+
+  cockroach:
+    image: cockroachdb/cockroach:latest
+    command: start-single-node --insecure
+    ports: ["127.0.0.1:26257:26257"]
+    healthcheck:
+      test: ["CMD", "cockroach", "sql", "--insecure", "-e", "SELECT 1"]
+      interval: 5s
+      start_period: 15m
+      retries: 60
+
+  yugabyte:
+    image: yugabytedb/yugabyte:latest
+    hostname: yugabyte
+    command: bin/yugabyted start --background=false --advertise_address=yugabyte
+    ports: ["127.0.0.1:5433:5433"]
+    healthcheck:
+      test: ["CMD", "bin/ysqlsh", "-h", "yugabyte", "-c", "SELECT 1"]
+      interval: 10s
+      start_period: 15m
+      retries: 60
+
+  tidb:
+    image: pingcap/tidb:latest
+    ports: ["127.0.0.1:4000:4000"]
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SQV_DB_PASSWORD}
+    ports: ["127.0.0.1:14330:1433"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'"]
+      interval: 5s
+      start_period: 15m
+      retries: 60
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    environment:
+      CLICKHOUSE_USER: sqv
+      CLICKHOUSE_PASSWORD: ${SQV_DB_PASSWORD}
+      CLICKHOUSE_DB: sqv_sample
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports: ["127.0.0.1:8123:8123"]
+    healthcheck:
+      # The image has no shell; the client reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD itself.
+      test: ["CMD", "clickhouse", "client", "-q", "SELECT 1"]
+      interval: 5s
+      start_period: 15m
+      retries: 60
+
+  oracle:
+    image: gvenzl/oracle-free:slim
+    environment:
+      ORACLE_PASSWORD: ${SQV_DB_PASSWORD}
+    ports: ["127.0.0.1:15210:1521"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      start_period: 15m
+      retries: 90
+
+  libsql:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    ports: ["127.0.0.1:8080:8080"]
