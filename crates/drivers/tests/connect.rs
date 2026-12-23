@@ -187,7 +187,8 @@ async fn server_over_tls_and_tunnel(engine: Engine, variable: &str, encrypted: &
         // Signed by a CA the profile does not name.
         target.ca_file = None;
         let outcome = connect(&profile(engine, Target::Host(target.clone())), &secrets, &known_hosts).await;
-        assert!(matches!(outcome.err(), Some(DbError::Tls(_))));
+        let error = outcome.err();
+        assert!(matches!(error, Some(DbError::Tls(_))), "{error:?}");
         target.ca_file = parts.get(5).map(PathBuf::from);
         target.tls = TlsMode::VerifyCa;
     }

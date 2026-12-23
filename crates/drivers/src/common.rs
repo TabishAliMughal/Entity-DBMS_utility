@@ -12,6 +12,8 @@ pub(crate) fn map_err(error: sqlx::Error) -> DbError {
     use sqlx::Error as E;
     match error {
         E::Database(db) => database_error(db.as_ref()),
+        // rustls reports certificate problems as I/O errors.
+        E::Io(e) if e.to_string().contains("certificate") => DbError::Tls(e.to_string()),
         E::Io(e) => DbError::Connect(e.to_string()),
         E::Tls(e) => DbError::Tls(e.to_string()),
         E::PoolTimedOut => DbError::Timeout("no connection became available".into()),

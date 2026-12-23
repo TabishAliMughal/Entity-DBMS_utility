@@ -18,6 +18,7 @@ use sqv_core::{
 use crate::common::{Lease, Sessions, flag, map_err, number, opt, row_stream, text, text_or_bytes};
 
 const D: Dialect = Dialect::MySql;
+const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
 
 pub struct MySqlDriver {
     pool: MySqlPool,
@@ -29,17 +30,20 @@ impl MySqlDriver {
     pub async fn connect(options: MySqlConnectOptions, host: &str, timeout: Duration, read_only: bool) -> Result<Self> {
         let options = options.statement_cache_capacity(0);
         // One direct attempt first: the pool would retry and report only a timeout.
-        let first = tokio::time::timeout(timeout, options.connect())
+        let mut first = tokio::time::timeout(timeout, options.connect())
             .await
             .map_err(|_| DbError::Timeout(format!("no answer within {} s", timeout.as_secs())))?
             .map_err(map_err)?;
+        if read_only {
+            sqlx::raw_sql(READ_ONLY).execute(&mut first).await.map_err(|e| {
+                DbError::Unsupported(format!("read-only connections on this server, which cannot enforce them: {e}"))
+            })?;
+        }
         sqlx::Connection::close(first).await.map_err(map_err)?;
         let mut pool = MySqlPoolOptions::new().max_connections(5).acquire_timeout(timeout);
         if read_only {
             pool = pool.after_connect(|conn, _| {
-                Box::pin(
-                    async move { sqlx::raw_sql("SET SESSION TRANSACTION READ ONLY").execute(conn).await.map(drop) },
-                )
+                Box::pin(async move { sqlx::raw_sql(READ_ONLY).execute(conn).await.map(drop) })
             });
         }
         let pool = pool.connect_lazy_with(options);
