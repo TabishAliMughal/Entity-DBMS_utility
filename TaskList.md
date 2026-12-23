@@ -27,7 +27,7 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 ## Drivers (one task per engine or family)
 11. [x] MySQL family driver (`sqlx` mysql): connect, catalog, streamed query, execute, cancel, DDL fetch; flavour detection for MySQL, MariaDB, Percona, TiDB, Aurora/RDS. **Depends on:** 8, 5.
 12. [x] PostgreSQL family driver (`sqlx` postgres): same surface; flavour detection for PostgreSQL, CockroachDB, YugabyteDB, Aurora/RDS PG, Redshift (catalog fallbacks). **Depends on:** 8, 5.
-13. [ ] SQL Server / Azure SQL driver (`tiberius`). **Depends on:** 8, 5, 6.
+13. [x] SQL Server / Azure SQL driver (`tiberius`). **Depends on:** 8, 5, 6.
 14. [x] SQLite driver (`sqlx` sqlite): file open/create/read-only, PRAGMA support, rebuild-based ALTER. **Depends on:** 8, 5.
 15. [ ] DuckDB driver (`duckdb`, in `drivers-extra`): file and in-memory, Parquet/CSV as tables. **Depends on:** 8, 5.
 16. [ ] Oracle driver (`oracle` crate, `spawn_blocking`; Instant Client error path); spike sibyl if the crate blocks. **Done when:** the "Oracle client folder" setting is passed to `InitParams::oracle_client_lib_dir`; empty falls back to the exe folder then PATH; a failed `oci.dll` load shows a clear message with the Instant Client download link and the rest of the app keeps working. **Depends on:** 8, 5.

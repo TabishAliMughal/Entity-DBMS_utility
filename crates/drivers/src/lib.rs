@@ -2,6 +2,7 @@
 
 mod common;
 mod connect;
+mod mssql;
 mod mysql;
 mod postgres;
 mod sqlite;
@@ -10,6 +11,7 @@ pub mod store;
 mod tunnel;
 
 pub use connect::{Connection, Secrets, connect};
+pub use mssql::MsSqlDriver;
 pub use mysql::MySqlDriver;
 pub use postgres::PostgresDriver;
 pub use sqlite::SqliteDriver;

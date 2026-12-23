@@ -19,8 +19,12 @@ pub const COLORS: [(&str, u32); 5] =
     [("red", 0xe5484d), ("orange", 0xf76b15), ("yellow", 0xffc53d), ("green", 0x46a758), ("blue", 0x3e8ed0)];
 
 /// Engines with a driver; the server flavour is detected after connecting.
-const ENGINES: [(Engine, &str, u16); 3] =
-    [(Engine::Sqlite, "SQLite", 0), (Engine::PostgreSql, "PostgreSQL", 5432), (Engine::MySql, "MySQL / MariaDB", 3306)];
+const ENGINES: [(Engine, &str, u16); 4] = [
+    (Engine::Sqlite, "SQLite", 0),
+    (Engine::PostgreSql, "PostgreSQL", 5432),
+    (Engine::MySql, "MySQL / MariaDB", 3306),
+    (Engine::SqlServer, "SQL Server", 1433),
+];
 
 const TLS: [(TlsMode, &str); 5] = [
     (TlsMode::Disable, "Disable"),
@@ -95,6 +99,7 @@ impl ConnectionForm {
             engine: profile.as_ref().map_or(Engine::Sqlite, |p| match p.engine.dialect() {
                 sqv_core::Dialect::Sqlite => Engine::Sqlite,
                 sqv_core::Dialect::MySql => Engine::MySql,
+                sqv_core::Dialect::MsSql => Engine::SqlServer,
                 _ => Engine::PostgreSql,
             }),
             tls: host.tls,

@@ -216,6 +216,7 @@ impl QueryTab {
         self.status = "Running…".into();
         let session = self.session.clone();
         let (autocommit, in_transaction, limit) = (self.autocommit, self.in_transaction, self.row_limit.max(1));
+        let dialect = self.dialect;
         let started = Instant::now();
         let task = rt().spawn(async move {
             let mut slot = session.lock().await;
@@ -234,7 +235,8 @@ impl QueryTab {
                 let word = sql::first_word(&statement);
                 let controls = ["BEGIN", "START", "COMMIT", "ROLLBACK", "END", "SET"].contains(&word.as_str());
                 if !autocommit && !outcome.in_transaction && !controls {
-                    if let Err(e) = session.execute("BEGIN").await {
+                    let begin = if dialect == Dialect::MsSql { "BEGIN TRANSACTION" } else { "BEGIN" };
+                    if let Err(e) = session.execute(begin).await {
                         outcome.error = Some(e.to_string());
                         break;
                     }
@@ -243,10 +245,13 @@ impl QueryTab {
                 let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
                 match run_one(session.as_mut(), &statement, opts, limit).await {
                     Ok(set) => {
+                        let upper = statement.to_ascii_uppercase();
                         match word.as_str() {
+                            // In T-SQL `BEGIN` alone only opens a block.
+                            "BEGIN" if dialect == Dialect::MsSql && !upper.contains("TRAN") => {}
                             "BEGIN" | "START" => outcome.in_transaction = true,
                             "COMMIT" | "END" => outcome.in_transaction = false,
-                            "ROLLBACK" if !statement.to_ascii_uppercase().contains(" TO ") => {
+                            "ROLLBACK" if !upper.contains(" TO ") => {
                                 outcome.in_transaction = false;
                             }
                             _ => {}
@@ -255,6 +260,10 @@ impl QueryTab {
                         outcome.results.push(set);
                     }
                     Err(e) => {
+                        // Cancelling on SQL Server closes the connection, which rolls back.
+                        if dialect == Dialect::MsSql && matches!(e, DbError::Cancelled) {
+                            outcome.in_transaction = false;
+                        }
                         outcome.error = Some(describe(e, line));
                         break;
                     }

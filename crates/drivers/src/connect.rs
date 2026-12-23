@@ -7,7 +7,9 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqv_core::{ConnectionProfile, DbError, Dialect, Driver, HostTarget, Result, Target, TlsMode};
 
-use crate::{MySqlDriver, PostgresDriver, SqliteDriver, Tunnel};
+use tiberius::{AuthMethod, Config, EncryptionLevel};
+
+use crate::{MsSqlDriver, MySqlDriver, PostgresDriver, SqliteDriver, Tunnel};
 
 /// What is kept in the credential store rather than in the profile.
 #[derive(Clone, Default)]
@@ -32,7 +34,9 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
             let driver = SqliteDriver::open(path, profile.read_only, false, timeout).await?;
             Ok(Connection { driver: Box::new(driver), _tunnel: None })
         }
-        Target::Host(target) if matches!(dialect, Dialect::MySql | Dialect::Postgres | Dialect::Redshift) => {
+        Target::Host(target)
+            if matches!(dialect, Dialect::MySql | Dialect::Postgres | Dialect::Redshift | Dialect::MsSql) =>
+        {
             let tunnel = match &target.ssh {
                 Some(_) if target.tls == TlsMode::VerifyFull => {
                     return Err(DbError::Tls(
@@ -49,7 +53,10 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
                 None => (target.host.as_str(), target.port),
             };
             let password = secrets.password.as_deref();
-            let driver: Box<dyn Driver> = if dialect == Dialect::MySql {
+            let driver: Box<dyn Driver> = if dialect == Dialect::MsSql {
+                let config = mssql_config(target, host, port, password)?;
+                Box::new(MsSqlDriver::connect(config, &target.host, timeout).await?)
+            } else if dialect == Dialect::MySql {
                 let options = mysql_options(target, host, port, password);
                 Box::new(MySqlDriver::connect(options, &target.host, timeout, profile.read_only).await?)
             } else {
@@ -63,6 +70,35 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
         }
         _ => Err(DbError::Unsupported(format!("connecting to {} this way yet", profile.engine.name()))),
     }
+}
+
+fn mssql_config(target: &HostTarget, host: &str, port: u16, password: Option<&str>) -> Result<Config> {
+    if target.client_cert_file.is_some() {
+        return Err(DbError::Unsupported("client certificates on SQL Server".into()));
+    }
+    let mut config = Config::new();
+    config.host(host);
+    config.port(port);
+    config.authentication(AuthMethod::sql_server(&target.user, password.unwrap_or_default()));
+    if let Some(database) = &target.database {
+        config.database(database);
+    }
+    match target.tls {
+        TlsMode::Disable => config.encryption(EncryptionLevel::NotSupported),
+        // Encrypted without checking the certificate, as the other engines do in these modes.
+        TlsMode::Prefer | TlsMode::Require => {
+            config.encryption(EncryptionLevel::Required);
+            config.trust_cert();
+        }
+        // The client always checks the name too, so verify-ca is as strict as verify-full.
+        TlsMode::VerifyCa | TlsMode::VerifyFull => {
+            config.encryption(EncryptionLevel::Required);
+            if let Some(file) = &target.ca_file {
+                config.trust_cert_ca(file.display());
+            }
+        }
+    }
+    Ok(config)
 }
 
 fn pg_options(target: &HostTarget, host: &str, port: u16, password: Option<&str>) -> PgConnectOptions {
