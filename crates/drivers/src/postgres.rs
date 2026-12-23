@@ -469,7 +469,10 @@ impl Driver for PostgresDriver {
     }
 
     fn capabilities(&self) -> Capabilities {
-        self.engine.capabilities()
+        let mut capabilities = self.engine.capabilities();
+        // YugabyteDB commits schema changes even inside a transaction.
+        capabilities.transactional_ddl &= self.engine != Engine::YugabyteDb;
+        capabilities
     }
 
     async fn ping(&self) -> Result<ServerInfo> {

@@ -102,5 +102,6 @@ async fn server() {
     db.execute("DROP TABLE IF EXISTS sqv_apply").await.unwrap();
     let statements = vec!["CREATE TABLE sqv_apply (a INT)".to_owned(), "CREATE TABLE sqv_apply (a INT)".to_owned()];
     assert!(db.apply(&statements).await.is_err());
-    assert!(db.execute("SELECT * FROM sqv_apply").await.is_err());
+    let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
+    assert_eq!(left_behind, !db.capabilities().transactional_ddl);
 }
