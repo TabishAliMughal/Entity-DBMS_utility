@@ -67,7 +67,7 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 
 ## Quality and release
 46. [ ] Run conformance and integration suites on every engine with a local or docker instance; fix defects. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 20.
-47. [ ] Run the opt-in cloud engine tests (Snowflake, Redshift, Azure SQL, Turso, D1, Aurora/RDS) with the user's test accounts; fix defects. **Depends on:** 18, 19, 46.
+47. [ ] Label the Snowflake, Redshift, Azure SQL, Turso and D1 connections "untested" in the app and docs (no trial accounts, user 2026-12-23); run the opt-in cloud tests for Aurora/RDS only, with the user's test account, and fix defects. **Depends on:** 18, 19, 46.
 48. [ ] Performance pass: startup, memory, 1M-row stream, 200-table diagram; record in `docs/performance.md`. **Depends on:** 34, 40, 43.
 49. [ ] Feature walk-through against the PRD acceptance criteria, parity table and engine matrix; screenshots in `docs/`. **Depends on:** 45, 46.
 50. [ ] Accessibility, DPI and error-path review (bad credentials, lost connection, huge values, missing Instant Client). **Depends on:** 49.
