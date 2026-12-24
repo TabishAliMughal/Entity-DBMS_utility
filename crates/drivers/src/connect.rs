@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqv_core::{ConnectionProfile, DbError, Dialect, Driver, HostTarget, Result, Target, TlsMode};
+use sqv_core::{ConnectionProfile, DbError, Dialect, Driver, Engine, HostTarget, Result, Target, TlsMode};
 
 use tiberius::{AuthMethod, Config, EncryptionLevel};
 
-use crate::{MsSqlDriver, MySqlDriver, PostgresDriver, SqliteDriver, Tunnel};
+use crate::{
+    ClickHouseDriver, ClickHouseOptions, MsSqlDriver, MySqlDriver, PostgresDriver, SnowflakeAuth, SnowflakeDriver,
+    SnowflakeOptions, SqliteDriver, SqliteHttpDriver, Tunnel,
+};
 
 /// What is kept in the credential store rather than in the profile.
 #[derive(Clone, Default)]
@@ -37,7 +40,10 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
             Ok(Connection { driver: Box::new(driver), _tunnel: None })
         }
         Target::Host(target)
-            if matches!(dialect, Dialect::MySql | Dialect::Postgres | Dialect::Redshift | Dialect::MsSql) =>
+            if matches!(
+                dialect,
+                Dialect::MySql | Dialect::Postgres | Dialect::Redshift | Dialect::MsSql | Dialect::ClickHouse
+            ) =>
         {
             let tunnel = match &target.ssh {
                 Some(_) if target.tls == TlsMode::VerifyFull => {
@@ -55,7 +61,21 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
                 None => (target.host.as_str(), target.port),
             };
             let password = secrets.password.as_deref();
-            let driver: Box<dyn Driver> = if dialect == Dialect::MsSql {
+            let driver: Box<dyn Driver> = if dialect == Dialect::ClickHouse {
+                let options = ClickHouseOptions {
+                    host: host.to_owned(),
+                    port,
+                    user: target.user.clone(),
+                    password: secrets.password.clone(),
+                    database: target.database.clone(),
+                    tls: target.tls,
+                    ca_file: target.ca_file.clone(),
+                    client_cert_file: target.client_cert_file.clone(),
+                    client_key_file: target.client_key_file.clone(),
+                    read_only: profile.read_only,
+                };
+                Box::new(ClickHouseDriver::connect(options, timeout).await?)
+            } else if dialect == Dialect::MsSql {
                 let config = mssql_config(target, host, port, password)?;
                 Box::new(MsSqlDriver::connect(config, &target.host, timeout).await?)
             } else if dialect == Dialect::MySql {
@@ -69,6 +89,39 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
                 Box::new(PostgresDriver::connect(options, &target.host, timeout).await?)
             };
             Ok(Connection { driver, _tunnel: tunnel })
+        }
+        Target::Http(http) => {
+            let token = secrets.password.clone();
+            let account = http.account.clone().unwrap_or_default();
+            let driver: Box<dyn Driver> = match profile.engine {
+                Engine::LibSql => {
+                    Box::new(SqliteHttpDriver::libsql(&http.url, token, profile.read_only, timeout).await?)
+                }
+                Engine::D1 => {
+                    let database = http.database.clone().unwrap_or_default();
+                    let driver =
+                        SqliteHttpDriver::d1(&http.url, &account, &database, token, profile.read_only, timeout);
+                    Box::new(driver.await?)
+                }
+                Engine::Snowflake => {
+                    let auth = match (&http.key_file, token) {
+                        (Some(file), _) => SnowflakeAuth::KeyPair(file.clone()),
+                        (None, Some(token)) => SnowflakeAuth::Token(token),
+                        (None, None) => return Err(DbError::Auth("enter a token or choose a key file".into())),
+                    };
+                    let options = SnowflakeOptions {
+                        url: http.url.clone(),
+                        account,
+                        user: http.user.clone().unwrap_or_default(),
+                        database: http.database.clone(),
+                        warehouse: http.warehouse.clone(),
+                        role: http.role.clone(),
+                    };
+                    Box::new(SnowflakeDriver::connect(options, auth, profile.read_only, timeout).await?)
+                }
+                other => return Err(DbError::Unsupported(format!("connecting to {} by URL", other.name()))),
+            };
+            Ok(Connection { driver, _tunnel: None })
         }
         _ => Err(DbError::Unsupported(format!("connecting to {} this way yet", profile.engine.name()))),
     }

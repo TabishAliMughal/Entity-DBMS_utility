@@ -3,7 +3,8 @@
 use crate::Dialect;
 
 /// The statements of `script` without their terminators. Understands quotes, comments,
-/// PostgreSQL dollar quotes, `DELIMITER` (MySQL), `GO` (SQL Server) and SQLite trigger bodies.
+/// PostgreSQL dollar quotes, `DELIMITER` (MySQL), `GO` (SQL Server), PL/SQL blocks ended by `/` (Oracle)
+/// and SQLite trigger bodies.
 pub fn split(d: Dialect, script: &str) -> Vec<String> {
     use Dialect::*;
     let mut out = Vec::new();
@@ -45,7 +46,23 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
                 continue;
             }
         }
-        if rest.starts_with(delimiter.as_str()) && depth == 0 {
+        if d == Oracle && c == b'/' && rest.split('\n').next().is_some_and(|l| l.trim_end() == "/") && line_start() {
+            if code {
+                out.push(script[start..i].trim().to_owned());
+            }
+            (i, start, code) = (i + 1, i + 1, false);
+            words.clear();
+            continue;
+        }
+        // A PL/SQL block holds `;` itself. `BEGIN;` alone is the editor's transaction start.
+        let block = d == Oracle
+            && words.first().is_some_and(|first| {
+                first == "DECLARE"
+                    || (first == "BEGIN" && words.len() > 1)
+                    || (first == "CREATE"
+                        && words.iter().any(|w| ["FUNCTION", "PROCEDURE", "TRIGGER", "PACKAGE"].contains(&w.as_str())))
+            });
+        if rest.starts_with(delimiter.as_str()) && depth == 0 && !block {
             if code {
                 out.push(script[start..i].trim().to_owned());
             }
@@ -222,5 +239,11 @@ mod tests {
         let routine = "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\nSELECT 2;";
         assert_eq!(split(Dialect::MySql, routine), ["CREATE PROCEDURE p() BEGIN SELECT 1; END", "SELECT 2"]);
         assert_eq!(split(Dialect::MsSql, "SELECT 1\nGO\nSELECT 'é';\n"), ["SELECT 1", "SELECT 'é'"]);
+        let oracle =
+            "BEGIN; CREATE OR REPLACE FUNCTION f RETURN INT IS BEGIN RETURN 1; END;\n/\nSELECT 4 / 2 FROM dual;";
+        assert_eq!(
+            split(Dialect::Oracle, oracle),
+            ["BEGIN", "CREATE OR REPLACE FUNCTION f RETURN INT IS BEGIN RETURN 1; END;", "SELECT 4 / 2 FROM dual"]
+        );
     }
 }

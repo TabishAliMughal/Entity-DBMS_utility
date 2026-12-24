@@ -56,6 +56,8 @@ pub struct Capabilities {
     pub enforced_fks: bool,
     pub file_based: bool,
     pub has_schemas: bool,
+    /// Gives the `CREATE` script of an object.
+    pub has_ddl: bool,
 }
 
 impl Engine {
@@ -164,10 +166,16 @@ impl Engine {
             has_explain: true,
             has_tunnel: true,
             enforced_fks: true,
+            has_ddl: true,
             ..Capabilities::default()
         };
-        let file =
-            Capabilities { has_explain: true, transactional_ddl: true, enforced_fks: true, ..Capabilities::default() };
+        let file = Capabilities {
+            has_explain: true,
+            transactional_ddl: true,
+            enforced_fks: true,
+            has_ddl: true,
+            ..Capabilities::default()
+        };
         match self {
             MySql | MariaDb | Percona | TiDb | AuroraMySql | RdsMySql => server,
             PostgreSql | CockroachDb | YugabyteDb | AuroraPostgres | RdsPostgres | SqlServer | AzureSql => {
@@ -251,7 +259,7 @@ mod tests {
                 assert!(!c.has_users && !c.has_tunnel && !c.has_server_status, "{engine:?}");
             }
         }
-        assert!(!Engine::Odbc.capabilities().has_explain);
+        assert!(!Engine::Odbc.capabilities().has_explain && !Engine::Odbc.capabilities().has_ddl);
         assert!(Engine::Snowflake.is_untested() && !Engine::PostgreSql.is_untested());
     }
 }

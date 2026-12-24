@@ -92,7 +92,8 @@ services:
       CLICKHOUSE_PASSWORD: ${SQV_DB_PASSWORD}
       CLICKHOUSE_DB: sqv_sample
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
-    ports: ["127.0.0.1:8123:8123"]
+    # Host port 8123 may be taken by a locally installed ClickHouse.
+    ports: ["127.0.0.1:18123:8123"]
     healthcheck:
       # The image has no shell; the client reads CLICKHOUSE_USER and CLICKHOUSE_PASSWORD itself.
       test: ["CMD", "clickhouse", "client", "-q", "SELECT 1"]

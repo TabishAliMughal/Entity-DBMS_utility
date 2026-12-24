@@ -9,14 +9,18 @@ publish.workspace = true
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"], optional = true }
+odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80"], optional = true }
+oracle = { version = "0.6", optional = true }
 serde_json = "1.0.157"
 sqv-core = { version = "0.1.0", path = "../core" }
 sqv-drivers = { version = "0.1.0", path = "../drivers" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [features]
-default = ["duckdb"]
+default = ["duckdb", "oracle", "odbc"]
 duckdb = ["dep:duckdb"]
+oracle = ["dep:oracle"]
+odbc = ["dep:odbc-api"]
 
 [dev-dependencies]
 futures-util = "0.3"

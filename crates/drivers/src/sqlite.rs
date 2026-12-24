@@ -20,6 +20,12 @@ use crate::sqlite_ddl;
 
 const D: Dialect = Dialect::Sqlite;
 
+/// Runs a catalog query; the SQLite servers reached over HTTP read their schema the same way.
+#[async_trait]
+pub(crate) trait Fetch: Send + Sync {
+    async fn fetch(&self, sql: &str) -> Result<DataSet>;
+}
+
 pub struct SqliteDriver {
     pool: SqlitePool,
 }
@@ -53,149 +59,210 @@ impl SqliteDriver {
         conn.lock_handle().await.map_err(map_err)?.remove_progress_handler();
         Ok(conn)
     }
+}
 
+#[async_trait]
+impl Fetch for SqliteDriver {
     async fn fetch(&self, sql: &str) -> Result<DataSet> {
         fetch_on(&mut self.conn().await?, sql).await
     }
+}
 
-    async fn tables_of(&self, schema: &str) -> Result<Schema> {
-        let mut out = Schema { name: schema.to_owned(), ..Default::default() };
-        let q = D.quote(schema);
-        let list = self.fetch(&format!("PRAGMA {q}.table_list")).await?;
-        let scripts = self.fetch(&format!("SELECT type, name, tbl_name, sql FROM {q}.sqlite_schema")).await?;
-        let script = |kind: &str, name: &str| {
-            scripts.rows.iter().find(|r| text(r, 0) == kind && text(r, 1) == name).and_then(|r| opt(r, 3))
+pub(crate) async fn catalog(db: &dyn Fetch, scope: &Scope) -> Result<Catalog> {
+    // D1 has no `database_list`.
+    let databases = db.fetch("PRAGMA database_list").await.unwrap_or_default();
+    let mut schemas = Vec::new();
+    let mut names: Vec<String> = databases.rows.iter().map(|r| text(r, 1)).collect();
+    if names.is_empty() {
+        names.push("main".into());
+    }
+    for name in names {
+        if name != "temp" && scope.schema.as_ref().is_none_or(|s| *s == name) {
+            schemas.push(tables_of(db, &name).await?);
+        }
+    }
+    Ok(Catalog { schemas })
+}
+
+pub(crate) async fn ddl(db: &dyn Fetch, object: &ObjectRef) -> Result<String> {
+    let schema = D.quote(object.schema.as_deref().unwrap_or("main"));
+    let name = D.literal(&object.name);
+    let set = db
+        .fetch(&format!(
+            "SELECT sql FROM {schema}.sqlite_schema WHERE sql IS NOT NULL AND (name = {name} \
+             OR (tbl_name = {name} AND type IN ('index', 'trigger'))) ORDER BY name <> {name}, type, name"
+        ))
+        .await?;
+    if set.rows.is_empty() {
+        return Err(DbError::Other(format!("no object named {}", object.name)));
+    }
+    Ok(common::column(&set).iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"))
+}
+
+pub(crate) async fn stats(db: &dyn Fetch, kind: StatKind) -> Result<DataSet> {
+    match kind {
+        StatKind::Sizes => db
+            .fetch("SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC, name")
+            .await
+            .map_err(|e| DbError::PrerequisiteMissing(format!("the dbstat table: {e}"))),
+        StatKind::RowCounts => {
+            let tables =
+                db.fetch("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").await?;
+            let counts: Vec<String> = common::column(&tables)
+                .iter()
+                .map(|t| format!("SELECT {} AS name, COUNT(*) AS \"rows\" FROM {}", D.literal(t), D.quote(t)))
+                .collect();
+            if counts.is_empty() {
+                return Ok(DataSet::default());
+            }
+            db.fetch(&counts.join(" UNION ALL ")).await
+        }
+        _ => Err(DbError::Unsupported(format!("{kind:?} statistics in SQLite"))),
+    }
+}
+
+async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
+    let mut out = Schema { name: schema.to_owned(), ..Default::default() };
+    let q = D.quote(schema);
+    let list = db.fetch(&format!("PRAGMA {q}.table_list")).await?;
+    let scripts = db.fetch(&format!("SELECT type, name, tbl_name, sql FROM {q}.sqlite_schema")).await?;
+    let script = |kind: &str, name: &str| {
+        scripts.rows.iter().find(|r| text(r, 0) == kind && text(r, 1) == name).and_then(|r| opt(r, 3))
+    };
+    let mut names: Vec<(String, String)> = list
+        .rows
+        .iter()
+        .map(|r| (text(r, 1), text(r, 2)))
+        .filter(|(name, kind)| !name.starts_with("sqlite_") && !name.starts_with("_cf_") && kind != "shadow")
+        .collect();
+    names.sort();
+    for (name, kind) in names {
+        let info = db.fetch(&format!("PRAGMA {q}.table_xinfo({})", D.quote(&name))).await;
+        if kind == "view" {
+            // A view over a dropped table still has to be listed.
+            let columns = info.map(|i| i.rows.iter().map(plain_column).collect()).unwrap_or_default();
+            let definition = script("view", &name).unwrap_or_default();
+            out.views.push(View { name, columns, definition, materialized: false });
+            continue;
+        }
+        let info = info?;
+        let create = script("table", &name).unwrap_or_default();
+        let mut extra = sqlite_ddl::table_extra(&create);
+        let mut table = Table {
+            schema: (schema != "main").then(|| schema.to_owned()),
+            name: name.clone(),
+            primary_key_name: extra.primary_key_name.take(),
+            checks: std::mem::take(&mut extra.checks),
+            options: extra.options.take(),
+            rebuild_blockers: std::mem::take(&mut extra.blockers),
+            ..Default::default()
         };
-        let mut names: Vec<(String, String)> = list
+        if kind == "virtual" {
+            table.rebuild_blockers = vec!["virtual table".into()];
+        }
+        let mut key: Vec<(u64, String)> = Vec::new();
+        // Hidden column 1 belongs to virtual tables.
+        for row in info.rows.iter().filter(|r| text(r, 6) != "1") {
+            let mut column = plain_column(row);
+            if let Some(position) = number(row, 5).filter(|&p| p > 0) {
+                key.push((position, column.name.clone()));
+            }
+            if let Some(more) = extra.columns.iter().find(|c| c.name == column.name) {
+                column.collation.clone_from(&more.collation);
+                column.generated.clone_from(&more.generated);
+                column.auto_increment = more.auto_increment;
+            }
+            table.columns.push(column);
+        }
+        key.sort();
+        table.primary_key = key.into_iter().map(|(_, name)| name).collect();
+        read_indexes(db, &q, &mut table, &script).await?;
+        read_foreign_keys(db, &q, &mut table, &extra.foreign_key_names).await?;
+        table.triggers = scripts
             .rows
             .iter()
-            .map(|r| (text(r, 1), text(r, 2)))
-            .filter(|(name, kind)| !name.starts_with("sqlite_") && kind != "shadow")
+            .filter(|r| text(r, 0) == "trigger" && text(r, 2) == name)
+            .filter_map(|r| opt(r, 3))
             .collect();
-        names.sort();
-        for (name, kind) in names {
-            let info = self.fetch(&format!("PRAGMA {q}.table_xinfo({})", D.quote(&name))).await;
-            if kind == "view" {
-                // A view over a dropped table still has to be listed.
-                let columns = info.map(|i| i.rows.iter().map(plain_column).collect()).unwrap_or_default();
-                let definition = script("view", &name).unwrap_or_default();
-                out.views.push(View { name, columns, definition, materialized: false });
+        out.tables.push(table);
+    }
+    Ok(out)
+}
+
+async fn read_indexes(
+    db: &dyn Fetch,
+    schema: &str,
+    table: &mut Table,
+    script: &(dyn Fn(&str, &str) -> Option<String> + Sync),
+) -> Result<()> {
+    let list = db.fetch(&format!("PRAGMA {schema}.index_list({})", D.quote(&table.name))).await?;
+    // seq, name, unique, origin, partial
+    for row in list.rows.iter().filter(|r| text(r, 3) != "pk") {
+        let name = text(row, 1);
+        let columns = db.fetch(&format!("PRAGMA {schema}.index_xinfo({})", D.quote(&name))).await?;
+        let mut index = Index { name: name.clone(), unique: flag(row, 2), ..Default::default() };
+        let mut expression = false;
+        // seqno, cid, name, desc, coll, key
+        for part in columns.rows.iter().filter(|r| flag(r, 5)) {
+            let Some(column) = opt(part, 2) else {
+                expression = true;
                 continue;
-            }
-            let info = info?;
-            let create = script("table", &name).unwrap_or_default();
-            let mut extra = sqlite_ddl::table_extra(&create);
-            let mut table = Table {
-                schema: (schema != "main").then(|| schema.to_owned()),
-                name: name.clone(),
-                primary_key_name: extra.primary_key_name.take(),
-                checks: std::mem::take(&mut extra.checks),
-                options: extra.options.take(),
-                rebuild_blockers: std::mem::take(&mut extra.blockers),
-                ..Default::default()
             };
-            if kind == "virtual" {
-                table.rebuild_blockers = vec!["virtual table".into()];
+            let own = table.columns.iter().find(|c| c.name == column).and_then(|c| c.collation.clone());
+            if !text(part, 4).eq_ignore_ascii_case(own.as_deref().unwrap_or("BINARY")) {
+                table.rebuild_blockers.push(format!("collation of index {name}"));
             }
-            let mut key: Vec<(u64, String)> = Vec::new();
-            // Hidden column 1 belongs to virtual tables.
-            for row in info.rows.iter().filter(|r| text(r, 6) != "1") {
-                let mut column = plain_column(row);
-                if let Some(position) = number(row, 5).filter(|&p| p > 0) {
-                    key.push((position, column.name.clone()));
-                }
-                if let Some(more) = extra.columns.iter().find(|c| c.name == column.name) {
-                    column.collation.clone_from(&more.collation);
-                    column.generated.clone_from(&more.generated);
-                    column.auto_increment = more.auto_increment;
-                }
-                table.columns.push(column);
-            }
+            index.columns.push(IndexColumn { name: column, descending: flag(part, 3) });
+        }
+        if expression {
+            table.rebuild_blockers.push(format!("expression index {name}"));
+            continue;
+        }
+        index.predicate = script("index", &name).and_then(|sql| sqlite_ddl::index_predicate(&sql));
+        table.indexes.push(index);
+    }
+    table.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(())
+}
+
+async fn read_foreign_keys(
+    db: &dyn Fetch,
+    schema: &str,
+    table: &mut Table,
+    names: &[(Vec<String>, String)],
+) -> Result<()> {
+    let list = db.fetch(&format!("PRAGMA {schema}.foreign_key_list({})", D.quote(&table.name))).await?;
+    // id, seq, table, from, to, on_update, on_delete
+    let mut rows = list.rows;
+    rows.sort_by_key(|r| (number(r, 0), number(r, 1)));
+    for group in rows.chunk_by(|a, b| a[0] == b[0]) {
+        let columns: Vec<String> = group.iter().map(|r| text(r, 3)).collect();
+        let ref_table = text(&group[0], 2);
+        let mut ref_columns: Vec<String> = group.iter().filter_map(|r| opt(r, 4)).collect();
+        if ref_columns.is_empty() {
+            // `REFERENCES t` without columns means the primary key of t.
+            let info = db.fetch(&format!("PRAGMA {schema}.table_xinfo({})", D.quote(&ref_table))).await?;
+            let mut key: Vec<(u64, String)> =
+                info.rows.iter().filter_map(|r| Some((number(r, 5).filter(|&p| p > 0)?, text(r, 1)))).collect();
             key.sort();
-            table.primary_key = key.into_iter().map(|(_, name)| name).collect();
-            self.read_indexes(&q, &mut table, &script).await?;
-            self.read_foreign_keys(&q, &mut table, &extra.foreign_key_names).await?;
-            table.triggers = scripts
-                .rows
-                .iter()
-                .filter(|r| text(r, 0) == "trigger" && text(r, 2) == name)
-                .filter_map(|r| opt(r, 3))
-                .collect();
-            out.tables.push(table);
+            ref_columns = key.into_iter().map(|(_, name)| name).collect();
         }
-        Ok(out)
+        let name = names
+            .iter()
+            .find(|(c, _)| *c == columns)
+            .map_or_else(|| format!("fk_{}_{}", table.name, columns.join("_")), |(_, n)| n.clone());
+        table.foreign_keys.push(ForeignKey {
+            name,
+            columns,
+            ref_schema: None,
+            ref_table,
+            ref_columns,
+            on_update: fk_action(&text(&group[0], 5)),
+            on_delete: fk_action(&text(&group[0], 6)),
+        });
     }
-
-    async fn read_indexes(
-        &self,
-        schema: &str,
-        table: &mut Table,
-        script: &(dyn Fn(&str, &str) -> Option<String> + Sync),
-    ) -> Result<()> {
-        let list = self.fetch(&format!("PRAGMA {schema}.index_list({})", D.quote(&table.name))).await?;
-        // seq, name, unique, origin, partial
-        for row in list.rows.iter().filter(|r| text(r, 3) != "pk") {
-            let name = text(row, 1);
-            let columns = self.fetch(&format!("PRAGMA {schema}.index_xinfo({})", D.quote(&name))).await?;
-            let mut index = Index { name: name.clone(), unique: flag(row, 2), ..Default::default() };
-            let mut expression = false;
-            // seqno, cid, name, desc, coll, key
-            for part in columns.rows.iter().filter(|r| flag(r, 5)) {
-                let Some(column) = opt(part, 2) else {
-                    expression = true;
-                    continue;
-                };
-                let own = table.columns.iter().find(|c| c.name == column).and_then(|c| c.collation.clone());
-                if !text(part, 4).eq_ignore_ascii_case(own.as_deref().unwrap_or("BINARY")) {
-                    table.rebuild_blockers.push(format!("collation of index {name}"));
-                }
-                index.columns.push(IndexColumn { name: column, descending: flag(part, 3) });
-            }
-            if expression {
-                table.rebuild_blockers.push(format!("expression index {name}"));
-                continue;
-            }
-            index.predicate = script("index", &name).and_then(|sql| sqlite_ddl::index_predicate(&sql));
-            table.indexes.push(index);
-        }
-        table.indexes.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(())
-    }
-
-    async fn read_foreign_keys(&self, schema: &str, table: &mut Table, names: &[(Vec<String>, String)]) -> Result<()> {
-        let list = self.fetch(&format!("PRAGMA {schema}.foreign_key_list({})", D.quote(&table.name))).await?;
-        // id, seq, table, from, to, on_update, on_delete
-        let mut rows = list.rows;
-        rows.sort_by_key(|r| (number(r, 0), number(r, 1)));
-        for group in rows.chunk_by(|a, b| a[0] == b[0]) {
-            let columns: Vec<String> = group.iter().map(|r| text(r, 3)).collect();
-            let ref_table = text(&group[0], 2);
-            let mut ref_columns: Vec<String> = group.iter().filter_map(|r| opt(r, 4)).collect();
-            if ref_columns.is_empty() {
-                // `REFERENCES t` without columns means the primary key of t.
-                let info = self.fetch(&format!("PRAGMA {schema}.table_xinfo({})", D.quote(&ref_table))).await?;
-                let mut key: Vec<(u64, String)> =
-                    info.rows.iter().filter_map(|r| Some((number(r, 5).filter(|&p| p > 0)?, text(r, 1)))).collect();
-                key.sort();
-                ref_columns = key.into_iter().map(|(_, name)| name).collect();
-            }
-            let name = names
-                .iter()
-                .find(|(c, _)| *c == columns)
-                .map_or_else(|| format!("fk_{}_{}", table.name, columns.join("_")), |(_, n)| n.clone());
-            table.foreign_keys.push(ForeignKey {
-                name,
-                columns,
-                ref_schema: None,
-                ref_table,
-                ref_columns,
-                on_update: fk_action(&text(&group[0], 5)),
-                on_delete: fk_action(&text(&group[0], 6)),
-            });
-        }
-        table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(())
-    }
+    table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(())
 }
 
 fn fk_action(word: &str) -> FkAction {
@@ -351,17 +418,6 @@ impl Driver for SqliteDriver {
         Ok(ServerInfo { version: common::column(&set).concat(), flavour: None })
     }
 
-    async fn catalog(&self, scope: &Scope) -> Result<Catalog> {
-        let databases = self.fetch("PRAGMA database_list").await?;
-        let mut schemas = Vec::new();
-        for name in databases.rows.iter().map(|r| text(r, 1)) {
-            if name != "temp" && scope.schema.as_ref().is_none_or(|s| *s == name) {
-                schemas.push(self.tables_of(&name).await?);
-            }
-        }
-        Ok(Catalog { schemas })
-    }
-
     async fn query(&self, sql: &str, opts: QueryOpts) -> Result<QueryResult> {
         let mut conn = self.conn().await?;
         let statement = (&mut *conn).prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await.map_err(map_err)?;
@@ -407,42 +463,16 @@ impl Driver for SqliteDriver {
         Ok(plan_tree(&set.rows))
     }
 
+    async fn catalog(&self, scope: &Scope) -> Result<Catalog> {
+        catalog(self, scope).await
+    }
+
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {
-        let schema = D.quote(object.schema.as_deref().unwrap_or("main"));
-        let name = D.literal(&object.name);
-        let set = self
-            .fetch(&format!(
-                "SELECT sql FROM {schema}.sqlite_schema WHERE sql IS NOT NULL AND (name = {name} \
-                 OR (tbl_name = {name} AND type IN ('index', 'trigger'))) ORDER BY name <> {name}, type, name"
-            ))
-            .await?;
-        if set.rows.is_empty() {
-            return Err(DbError::Other(format!("no object named {}", object.name)));
-        }
-        Ok(common::column(&set).iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"))
+        ddl(self, object).await
     }
 
     async fn stats(&self, kind: StatKind) -> Result<DataSet> {
-        match kind {
-            StatKind::Sizes => self
-                .fetch("SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC, name")
-                .await
-                .map_err(|e| DbError::PrerequisiteMissing(format!("the dbstat table: {e}"))),
-            StatKind::RowCounts => {
-                let tables = self
-                    .fetch("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-                    .await?;
-                let counts: Vec<String> = common::column(&tables)
-                    .iter()
-                    .map(|t| format!("SELECT {} AS name, COUNT(*) AS \"rows\" FROM {}", D.literal(t), D.quote(t)))
-                    .collect();
-                if counts.is_empty() {
-                    return Ok(DataSet::default());
-                }
-                self.fetch(&counts.join(" UNION ALL ")).await
-            }
-            _ => Err(DbError::Unsupported(format!("{kind:?} statistics in SQLite"))),
-        }
+        stats(self, kind).await
     }
 
     async fn admin(&self) -> Result<Box<dyn Admin>> {
@@ -457,7 +487,7 @@ impl Driver for SqliteDriver {
 }
 
 /// Builds the tree from the id, parent, unused, detail rows of `EXPLAIN QUERY PLAN`.
-fn plan_tree(rows: &[Row]) -> Plan {
+pub(crate) fn plan_tree(rows: &[Row]) -> Plan {
     fn children(rows: &[Row], parent: &str) -> Vec<Plan> {
         rows.iter()
             .filter(|r| text(r, 1) == parent)
