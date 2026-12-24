@@ -44,7 +44,7 @@ jobs:
           psql "$SQV_PG_URL" -v ON_ERROR_STOP=1 -f tests/fixtures/sample.postgres.sql -f tests/fixtures/sample.postgres.routines.sql
           mysql -h127.0.0.1 -uroot -pci-only sqv_sample < tests/fixtures/sample.mysql.sql
           mysql -h127.0.0.1 -uroot -pci-only sqv_sample < tests/fixtures/sample.mysql.routines.sql
-      - run: cargo test --locked -p sqv-core -p sqv-drivers -- --test-threads=1
+      - run: cargo test --locked --no-fail-fast -p sqv-core -p sqv-drivers -- --test-threads=1
 
   build:
     needs: lint-and-test

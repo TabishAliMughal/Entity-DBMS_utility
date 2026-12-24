@@ -277,6 +277,7 @@ fn store_round_trips_and_keeps_secrets_out() {
 
 /// Writes to the real Windows Credential Manager and removes the entry again.
 #[test]
+#[cfg_attr(not(windows), ignore = "needs the Windows Credential Manager")]
 fn secrets_round_trip_through_the_credential_manager() {
     use sqv_drivers::store::{load_secrets, save_secrets};
     let id = format!("sqv-test-{}", std::process::id());
