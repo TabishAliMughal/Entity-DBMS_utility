@@ -18,9 +18,9 @@ roxmltree = "0.21.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlformat = "0.5.1"
-sqv-core = { version = "0.1.0", path = "../core" }
-sqv-drivers = { version = "0.1.0", path = "../drivers" }
-sqv-drivers-extra = { version = "0.1.0", path = "../drivers-extra" }
+sqv-core = { version = "26.12.24", path = "../core" }
+sqv-drivers = { version = "26.12.24", path = "../drivers" }
+sqv-drivers-extra = { version = "26.12.24", path = "../drivers-extra" }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync"] }
 toml = "0.9"
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
