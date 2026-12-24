@@ -10,7 +10,6 @@ pub struct Structure {
     ctx: Ctx,
     schema: String,
     treemap: bool,
-    bounds: Bounds<Pixels>,
 }
 
 impl EventEmitter<ToolEvent> for Structure {}
@@ -53,7 +52,7 @@ pub fn size_text(bytes: u64) -> String {
 
 impl Structure {
     pub fn new(ctx: Ctx, schema: String) -> Self {
-        Self { ctx, schema, treemap: false, bounds: Bounds::default() }
+        Self { ctx, schema, treemap: false }
     }
 
     fn tables(&self) -> Vec<&Table> {
@@ -128,8 +127,9 @@ impl Structure {
         let mut shown: Vec<&Table> = tables.into_iter().take(150).collect();
         shown.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
         let weights: Vec<f64> = shown.iter().map(|t| weight(t).max(1.0)).collect();
-        let view = cx.entity();
-        let area = (0.0, 0.0, f32::from(self.bounds.size.width), f32::from(self.bounds.size.height));
+        // Laid out in a landscape unit box and placed by fraction, so nothing has to be measured.
+        const ASPECT: f32 = 1.4;
+        let area = (0.0, 0.0, ASPECT, 1.0);
         let boxes = treemap(&weights, area).into_iter().zip(shown).enumerate().map(|(i, ((x, y, w, h), table))| {
             let detail = table
                 .size_bytes
@@ -138,10 +138,10 @@ impl Structure {
                 .unwrap_or_default();
             div()
                 .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
+                .left(relative(x / ASPECT))
+                .top(relative(y))
+                .w(relative(w / ASPECT))
+                .h(relative(h))
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme.background)
@@ -152,27 +152,7 @@ impl Structure {
                 .child(div().truncate().child(detail))
         });
         let boxes: Vec<_> = boxes.collect();
-        div().size_full().p_3().child(
-            div()
-                .relative()
-                .size_full()
-                .child(
-                    canvas(
-                        move |bounds, _, cx| {
-                            view.update(cx, |this, cx| {
-                                if this.bounds.size != bounds.size {
-                                    this.bounds = bounds;
-                                    cx.notify();
-                                }
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .children(boxes),
-        )
+        div().size_full().p_3().child(div().relative().size_full().children(boxes))
     }
 }
 
