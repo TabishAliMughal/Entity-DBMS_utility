@@ -132,7 +132,8 @@ pub fn suggest(text: &str, offset: usize, catalog: &Catalog, dialect: Dialect) -
     let mut out: Vec<Suggestion> = Vec::new();
     let mut add = |name: &str, detail: &str, kind: Kind| {
         let lower = name.to_lowercase();
-        let wanted = lower.starts_with(&prefix) && !(qualifier.is_none() && lower == prefix);
+        // Checking the length first keeps a large schema from paying the duplicate scan for every name.
+        let wanted = out.len() < MAX && lower.starts_with(&prefix) && !(qualifier.is_none() && lower == prefix);
         if wanted && !out.iter().any(|s| s.label == name && s.kind == kind) {
             let insert = match kind {
                 Kind::Keyword | Kind::Function => name.to_owned(),
@@ -181,7 +182,6 @@ pub fn suggest(text: &str, offset: usize, catalog: &Catalog, dialect: Dialect) -
             add(word, "", Kind::Keyword);
         }
     }
-    out.truncate(MAX);
     (start, out)
 }
 
@@ -256,6 +256,21 @@ mod tests {
         let offset = sql.find('|').unwrap();
         let text = sql.replace('|', "");
         suggest(&text, offset, &catalog(), Dialect::Sqlite).1.into_iter().map(|s| s.label).collect()
+    }
+
+    /// PRD 5.3: under 50 ms, here on the 5,000 table schema of 5.2.
+    #[test]
+    fn a_large_schema_is_answered_quickly() {
+        let columns: Vec<Column> = (0..20).map(|i| Column { name: format!("c{i}"), ..Default::default() }).collect();
+        let tables = (0..5000)
+            .map(|i| Table { name: format!("t{i:04}"), columns: columns.clone(), ..Default::default() })
+            .collect();
+        let catalog = Catalog { schemas: vec![Schema { name: "main".into(), tables, ..Default::default() }] };
+        let started = std::time::Instant::now();
+        assert_eq!(suggest("SELECT t", 8, &catalog, Dialect::Sqlite).1.len(), 100);
+        assert_eq!(suggest("SELECT zz", 9, &catalog, Dialect::Sqlite).1.len(), 0);
+        println!("two completions over 5,000 tables: {:?}", started.elapsed());
+        assert!(cfg!(debug_assertions) || started.elapsed().as_millis() < 100, "{:?}", started.elapsed());
     }
 
     #[test]

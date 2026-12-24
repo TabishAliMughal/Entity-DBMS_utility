@@ -58,6 +58,25 @@ async fn server() {
 
     common::bound_edits(&db).await;
     common::designer(&db, None).await;
+    // Rebuilding a referenced table must not cascade into its children.
+    for sql in [
+        "DROP TABLE IF EXISTS sqv_kid",
+        "DROP TABLE IF EXISTS sqv_top",
+        "CREATE TABLE sqv_top (id INT PRIMARY KEY, n INT)",
+        "CREATE TABLE sqv_kid (top INT REFERENCES sqv_top (id) ON DELETE CASCADE)",
+        "INSERT INTO sqv_top VALUES (1, 2)",
+        "INSERT INTO sqv_kid VALUES (1)",
+    ] {
+        db.execute(sql).await.unwrap();
+    }
+    let catalog = db.catalog(&Scope::default()).await.unwrap();
+    let top = table(&catalog, "sqv_top").clone();
+    let wider = Column { data_type: "bigint".into(), ..top.columns[1].clone() };
+    let change = SchemaChange::AlterTable { table: Box::new(top), actions: vec![TableAction::AlterColumn(wider)] };
+    db.apply(&db.render_ddl(&change).unwrap()).await.unwrap();
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM sqv_kid").await, 1);
+    db.execute("DROP TABLE sqv_kid").await.unwrap();
+    db.execute("DROP TABLE sqv_top").await.unwrap();
 
     let read_only = SqliteHttpDriver::libsql(&url, None, true, wait).await.unwrap();
     let refused = read_only.execute("DELETE FROM department").await;

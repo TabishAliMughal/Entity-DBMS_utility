@@ -506,6 +506,10 @@ pub fn maintenance(engine: Engine, schema: Option<&str>, table: &str) -> Vec<(&'
             .map(|verb| (verb, format!("{} TABLE {t}", verb.to_uppercase())))
             .collect(),
         Dialect::Postgres if engine == Engine::CockroachDb => vec![("Analyze", format!("ANALYZE {t}"))],
+        // YugabyteDB has no REINDEX.
+        Dialect::Postgres if engine == Engine::YugabyteDb => {
+            vec![("Vacuum", format!("VACUUM {t}")), ("Analyze", format!("ANALYZE {t}"))]
+        }
         Dialect::Postgres => vec![
             ("Vacuum", format!("VACUUM {t}")),
             ("Analyze", format!("ANALYZE {t}")),

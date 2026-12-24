@@ -279,3 +279,14 @@ async fn edits_bind_their_values() {
 async fn the_designer_creates_reopens_and_alters() {
     common::designer(&open(Path::new(":memory:")).await, None).await;
 }
+
+/// Times the catalog read of a large file: `SQV_SQLITE_BIG=<file> cargo test --release --test sqlite -- --ignored`.
+#[tokio::test]
+#[ignore = "needs a large database file"]
+async fn time_the_catalog() {
+    let Ok(path) = std::env::var("SQV_SQLITE_BIG") else { return };
+    let db = open(Path::new(&path)).await;
+    let started = Instant::now();
+    let catalog = db.catalog(&Scope::default()).await.unwrap();
+    println!("{} tables in {:?}", catalog.schemas[0].tables.len(), started.elapsed());
+}

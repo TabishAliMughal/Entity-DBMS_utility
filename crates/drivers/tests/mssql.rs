@@ -137,7 +137,10 @@ async fn server() {
     common::bound_edits(db).await;
     common::designer(db, Some("dbo")).await;
     let count = "dbo.department";
-    common::user_sign_in(db, "dbo", count, async |user, password| Ok(open_as(user, password).await.driver)).await;
+    // With Windows sign-in (no user named) the server is a real one: no logins are made on it.
+    if std::env::var("SQV_MSSQL_TEST").is_ok_and(|v| v.split(',').nth(2).is_some_and(|u| !u.is_empty())) {
+        common::user_sign_in(db, "dbo", count, async |user, password| Ok(open_as(user, password).await.driver)).await;
+    }
 }
 
 #[tokio::test]

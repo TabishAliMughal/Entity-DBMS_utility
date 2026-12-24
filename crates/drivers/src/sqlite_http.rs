@@ -355,7 +355,9 @@ impl Driver for SqliteHttpDriver {
                             broken.len()
                         )));
                     }
-                } else {
+                } else if !statement.starts_with("PRAGMA legacy_alter_table") {
+                    // The libSQL server refuses that pragma. Without it a view on a rebuilt table
+                    // fails the rename, which rolls everything back.
                     http::execute(&session, statement).await?;
                 }
             }
