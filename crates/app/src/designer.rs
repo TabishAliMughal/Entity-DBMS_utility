@@ -262,7 +262,12 @@ impl Designer {
             column.default = some(read(&row.default));
             column.comment = some(read(&row.comment));
             if row.primary {
-                column.nullable = false;
+                // A column that joins the key stops being nullable; an existing key stays as it is.
+                let had = self
+                    .original
+                    .as_ref()
+                    .is_some_and(|t| row.original.as_ref().is_some_and(|name| t.primary_key.contains(name)));
+                column.nullable &= had;
                 primary.push(column.name.clone());
             }
             if let Some(original) = &row.original
@@ -296,7 +301,12 @@ impl Designer {
                 columns: names(&read(&row.columns)),
                 ref_table: read(&row.table),
                 ref_columns: names(&read(&row.references)),
-                ref_schema: row.base.ref_schema.clone().or_else(|| table.schema.clone()),
+                // An existing key is left as the catalog gave it; a new one points into this schema.
+                ref_schema: if row.base.ref_table.is_empty() {
+                    table.schema.clone()
+                } else {
+                    row.base.ref_schema.clone()
+                },
                 ..row.base.clone()
             })
             .collect();

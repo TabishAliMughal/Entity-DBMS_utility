@@ -152,6 +152,7 @@ impl DataTab {
         let (connection, offset) = (self.ctx.connection.clone(), self.offset);
         self.busy = true;
         self.editing = None;
+        (self.message, self.failed) = (String::new(), false);
         tool::run(
             cx,
             async move {
@@ -176,7 +177,7 @@ impl DataTab {
                         this.rows = data.rows;
                         this.gone.clear();
                         this.selected = None;
-                        (this.message, this.failed) = (String::new(), false);
+                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Err(e) => (this.message, this.failed) = (e.to_string(), true),
                 }

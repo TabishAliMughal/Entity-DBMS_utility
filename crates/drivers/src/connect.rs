@@ -134,7 +134,12 @@ fn mssql_config(target: &HostTarget, host: &str, port: u16, password: Option<&st
     let mut config = Config::new();
     config.host(host);
     config.port(port);
-    config.authentication(AuthMethod::sql_server(&target.user, password.unwrap_or_default()));
+    // No user name means the Windows account the app runs as.
+    config.authentication(if target.user.is_empty() {
+        AuthMethod::Integrated
+    } else {
+        AuthMethod::sql_server(&target.user, password.unwrap_or_default())
+    });
     if let Some(database) = &target.database {
         config.database(database);
     }
