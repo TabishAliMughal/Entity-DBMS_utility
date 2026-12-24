@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sqv_core::diagram::svg_png;
 use sqv_core::transfer::{Format, TextOptions, export, plain};
@@ -58,7 +59,7 @@ fn label(row: &[Value], value: usize) -> String {
     let parts: Vec<String> = row
         .iter()
         .enumerate()
-        .filter(|(i, v)| *i != value && number(v).is_none())
+        .filter(|(i, v)| *i != value && number(v).is_none() && !matches!(v, Value::Bool(_)))
         .filter_map(|(_, v)| plain(v))
         .collect();
     parts.join(".").chars().take(48).collect()
@@ -349,6 +350,8 @@ impl Render for Charts {
                     .on_click(cx.listener(|this, _, _, cx| this.open(View::Growth, cx))),
             );
         let live = view == View::Stat(StatKind::ServerStatus);
+        // Sessions and locks are lists: a bar per id would compare nothing.
+        let listing = matches!(view, View::Stat(StatKind::Sessions | StatKind::Locks));
         let columns = numeric(&self.data);
         let value_name = self.data.columns.get(self.value).map(|c| c.name.clone()).unwrap_or_default();
         let mut controls = tool::bar(cx).child(
@@ -377,7 +380,7 @@ impl Render for Charts {
                     this.rate = !this.rate;
                     cx.notify();
                 })));
-        } else if view != View::Growth {
+        } else if view != View::Growth && !listing {
             controls = controls
                 .child(button("value", &format!("Bars: {value_name}")).disabled(columns.len() < 2).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -432,6 +435,8 @@ impl Render for Charts {
                 .child(h_flex().flex_wrap().gap_1().p_2().children(metrics))
                 .child(div().flex_1().min_h_0().child(line_chart(points, cx)))
                 .into_any_element()
+        } else if listing {
+            Empty.into_any_element()
         } else {
             self.bar_chart(cx).into_any_element()
         };
@@ -440,7 +445,7 @@ impl Render for Charts {
             .size_full()
             .child(tabs)
             .child(controls)
-            .child(div().flex_1().min_h_0().child(chart))
+            .child(div().when(!listing, |d| d.flex_1()).min_h_0().child(chart))
             .children(grid)
             .child(tool::status(&self.message, self.failed, cx))
     }

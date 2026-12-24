@@ -223,6 +223,8 @@ pub struct AdminTab {
     data: DataSet,
     selected: Option<usize>,
     name: Entity<gpui_kit::component::input::InputState>,
+    variable: Entity<gpui_kit::component::input::InputState>,
+    table: Entity<gpui_kit::component::input::InputState>,
     value: Entity<gpui_kit::component::input::InputState>,
     password: Entity<gpui_kit::component::input::InputState>,
     target: Entity<gpui_kit::component::input::InputState>,
@@ -253,6 +255,8 @@ impl AdminTab {
             data: DataSet::default(),
             selected: None,
             name: tool::input(window, cx, "Name", ""),
+            variable: tool::input(window, cx, "Variable", ""),
+            table: tool::input(window, cx, "Table", ""),
             value: tool::input(window, cx, "Value", ""),
             password,
             target: tool::input(window, cx, "Schema or table", &schema),
@@ -298,7 +302,7 @@ impl AdminTab {
                 });
             }
             Section::Variables => {
-                self.name.update(cx, |input, cx| input.set_value(first, window, cx));
+                self.variable.update(cx, |input, cx| input.set_value(first, window, cx));
                 self.value.update(cx, |input, cx| input.set_value(second, window, cx));
             }
             _ => {}
@@ -341,7 +345,12 @@ impl AdminTab {
                 Ok(data) => {
                     tool::show(&this.grid, &data, cx);
                     if this.message.is_empty() {
-                        this.report(Ok(()), &format!("{} rows", data.rows.len()));
+                        let done = if section == Section::Logs && data.rows.is_empty() {
+                            "No log lines: the server is not writing a log file that can be read over SQL.".to_owned()
+                        } else {
+                            format!("{} rows", data.rows.len())
+                        };
+                        this.report(Ok(()), &done);
                     }
                     this.data = data;
                 }
@@ -473,10 +482,10 @@ impl Render for AdminTab {
                     .child(action("drop", "Drop", UserAction::Drop, cx)),
             ),
             Section::Variables => {
-                Some(tool::bar(cx).child(field(&self.name, 260.)).child(field(&self.value, 260.)).child(
+                Some(tool::bar(cx).child(field(&self.variable, 260.)).child(field(&self.value, 260.)).child(
                     button("set", "Change").on_click(cx.listener(|this, _, _, cx| {
                         let statements =
-                            variable_sql(this.ctx.engine, &tool::text(&this.name, cx), &tool::text(&this.value, cx));
+                            variable_sql(this.ctx.engine, &tool::text(&this.variable, cx), &tool::text(&this.value, cx));
                         this.propose(statements, cx);
                     })),
                 ))
@@ -489,10 +498,10 @@ impl Render for AdminTab {
                 ),
             ),
             Section::Maintenance => {
-                let table = tool::text(&self.target, cx);
+                let table = tool::text(&self.table, cx);
                 let schema = (!self.schema.is_empty()).then_some(self.schema.as_str());
                 let known = self.ctx.table(&self.schema, &table).is_some();
-                Some(tool::bar(cx).child(field(&self.target, 220.)).children(
+                Some(tool::bar(cx).child(field(&self.table, 220.)).children(
                     maintenance(self.ctx.engine, schema, &table).into_iter().enumerate().map(|(i, (label, sql))| {
                         button(("maintain", i), label)
                             .disabled(!known)
