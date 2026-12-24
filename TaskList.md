@@ -30,13 +30,13 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 13. [x] SQL Server / Azure SQL driver (`tiberius`). **Depends on:** 8, 5, 6.
 14. [x] SQLite driver (`sqlx` sqlite): file open/create/read-only, PRAGMA support, rebuild-based ALTER. **Depends on:** 8, 5.
 15. [x] DuckDB driver (`duckdb`, in `drivers-extra`): file and in-memory, Parquet/CSV as tables. **Depends on:** 8, 5.
-16. [ ] Oracle driver (`oracle` crate, `spawn_blocking`; Instant Client error path); spike sibyl if the crate blocks. **Done when:** the "Oracle client folder" setting is passed to `InitParams::oracle_client_lib_dir`; empty falls back to the exe folder then PATH; a failed `oci.dll` load shows a clear message with the Instant Client download link and the rest of the app keeps working. **Depends on:** 8, 5.
-17. [ ] ClickHouse driver (HTTP, JSONCompact streaming; `clickhouse` crate for bulk insert). **Depends on:** 8, 5.
-18. [ ] Snowflake driver (SQL REST API v2: key-pair JWT, OAuth/PAT; async statement polling and result partitions). **Depends on:** 8.
-19. [ ] libSQL/Turso driver (`libsql`) and Cloudflare D1 (REST). **Depends on:** 8.
-20. [ ] Generic ODBC driver (`odbc-api`): DSN/connection string, metadata-call catalog, reduced Capabilities. **Depends on:** 8, 5.
+16. [x] Oracle driver (`oracle` crate, `spawn_blocking`; Instant Client error path); spike sibyl if the crate blocks. **Done when:** the "Oracle client folder" setting is passed to `InitParams::oracle_client_lib_dir`; empty falls back to the exe folder then PATH; a failed `oci.dll` load shows a clear message with the Instant Client download link and the rest of the app keeps working. **Depends on:** 8, 5.
+17. [x] ClickHouse driver (HTTP, JSONCompact streaming; `clickhouse` crate for bulk insert). **Depends on:** 8, 5. _Plain HTTP for everything; the `clickhouse` crate is not used._
+18. [ ] Snowflake driver (SQL REST API v2: key-pair JWT, OAuth/PAT; async statement polling and result partitions). **Depends on:** 8. _Built 2026-12-24, labelled untested: run against canned answers only, no Snowflake account._
+19. [ ] libSQL/Turso driver (`libsql`) and Cloudflare D1 (REST). **Depends on:** 8. _Built 2026-12-24 without the `libsql` crate (plain Hrana over HTTP). libSQL server verified; D1 untested (canned answers only)._
+20. [x] Generic ODBC driver (`odbc-api`): DSN/connection string, metadata-call catalog, reduced Capabilities. **Depends on:** 8, 5.
 21. [x] Connection layer: TLS modes, SSH tunnel (russh), pooling, reconnect, timeouts, keyring storage, profile TOML store, recent files. **Done when:** connects through TLS and a tunnel on the server engines and opens SQLite/DuckDB files. **Depends on:** 11, 12, 13, 14.
-22. [ ] Explain in each driver (JSON/XML/text plan parsed into a common plan tree). **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18.
+22. [ ] Explain in each driver (JSON/XML/text plan parsed into a common plan tree). **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18. _Built 2026-12-24 and verified on SQLite, DuckDB, libSQL, PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB, SQL Server, ClickHouse and Oracle. Snowflake, D1 and Redshift untested (no account); YugabyteDB not rerun._
 23. [ ] Stats queries per engine (sizes, row counts, index usage, top queries, server status, sessions, locks), returning "prerequisite missing" where needed. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18.
 24. [ ] Admin queries per engine with `has_users` (users/roles/privileges, variables, process list, kill, maintenance commands). **Depends on:** 11, 12, 13, 16, 17, 18.
 
@@ -49,11 +49,11 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 28. [x] App shell: window, theme system (dark first from the sampled tokens, then light), tab strip, nav bar, sidebar, status bar, inspector, command palette, settings storage, session restore. **Depends on:** 3, 1.
 29. [x] Light theme (sampled values in `docs/PRD.md` 7.2), Mica background material option and accent choice (Windows colour, presets, custom). **Depends on:** 28.
 30. [x] Home page (recent connections, database cards, recent items). **Depends on:** 28.
-31. [ ] Connection manager UI: engine picker, profile editor per connection type (host, file, HTTP/cloud, ODBC), TLS and SSH fields, test, groups, colour tags, Workbench `connections.xml` import. **Depends on:** 21, 28.
-32. [ ] Object browser tree with filter, context menus, object info panel, lazy loading; hides features by Capabilities. **Depends on:** 28, 31.
+31. [x] Connection manager UI: engine picker, profile editor per connection type (host, file, HTTP/cloud, ODBC), TLS and SSH fields, test, groups, colour tags, Workbench `connections.xml` import. **Depends on:** 21, 28.
+32. [ ] Object browser tree with filter, context menus, object info panel, lazy loading; hides features by Capabilities. **Depends on:** 28, 31. _Filter, context menus, info panel and capability hiding verified; lazy loading is per connection only (the whole catalog is read on connect)._
 33. [x] Virtualised streaming results grid (copy, sort, filter, blob/text viewer). **Depends on:** 28, 8.
 34. [x] SQL editor: tabs, highlight, autocomplete, format, run modes, cancel, history, snippets, transactions toolbar, multiple result sets. **Depends on:** 32, 33.
-35. [ ] Visual Explain view. **Depends on:** 22, 34.
+35. [x] Visual Explain view. **Depends on:** 22, 34.
 36. [ ] Editable data view: inline edit, batch apply/discard, paging, filter. **Depends on:** 33.
 37. [ ] Table designer with SQL preview and apply. **Depends on:** 9, 32.
 38. [ ] Database, view, routine, trigger, sequence and event editors. **Depends on:** 37.
