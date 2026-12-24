@@ -103,8 +103,16 @@ impl PostgresDriver {
             _ => None,
         };
 
-        // CockroachDB has no size function.
-        let size = if self.engine == Engine::CockroachDb { "NULL" } else { "pg_total_relation_size(c.oid)" };
+        // CockroachDB has no size function. The function reads every file of a table, which took 50 s
+        // for 5,000 tables, so a large schema gets the planner's page counts instead.
+        // shortcut: the estimate leaves out TOAST and is 0 until a table is analyzed.
+        let size = if self.engine == Engine::CockroachDb {
+            "NULL"
+        } else {
+            "CASE WHEN count(*) OVER () <= 100 THEN pg_total_relation_size(c.oid) ELSE (c.relpages + coalesce((\
+             SELECT sum(x.relpages) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid \
+             WHERE i.indrelid = c.oid), 0)) * current_setting('block_size')::bigint END"
+        };
         for r in self
             .rows(&format!(
                 "SELECT n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class'), c.reltuples::bigint, \
