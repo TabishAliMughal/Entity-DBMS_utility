@@ -97,6 +97,11 @@ impl PostgresDriver {
             .collect();
         let mut tables: BTreeMap<(String, String), Table> = BTreeMap::new();
         let mut views: BTreeMap<(String, String), View> = BTreeMap::new();
+        // CockroachDB writes the database into view definitions, so a dump would only restore into it.
+        let database = match self.engine {
+            Engine::CockroachDb => Some(self.scalar("SELECT current_database()").await?),
+            _ => None,
+        };
 
         // CockroachDB has no size function.
         let size = if self.engine == Engine::CockroachDb { "NULL" } else { "pg_total_relation_size(c.oid)" };
@@ -117,12 +122,14 @@ impl PostgresDriver {
                     }
                 }
                 kind @ ("v" | "m") => {
-                    let view = View {
-                        name: key.1.clone(),
-                        definition: text(&r, 6).trim().trim_end_matches(';').to_owned(),
-                        materialized: kind == "m",
-                        ..Default::default()
-                    };
+                    let mut definition = text(&r, 6).trim().trim_end_matches(';').to_owned();
+                    if let Some(database) = &database {
+                        for schema in schemas.keys() {
+                            definition = definition.replace(&format!("{database}.{schema}."), &format!("{schema}."));
+                        }
+                    }
+                    let view =
+                        View { name: key.1.clone(), definition, materialized: kind == "m", ..Default::default() };
                     views.insert(key, view);
                 }
                 _ => {
@@ -448,6 +455,21 @@ async fn fetch_on(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<Data
     Ok(DataSet { columns, rows: rows.iter().map(decode).collect::<Result<_>>()? })
 }
 
+/// The table an `ALTER TABLE` or `CREATE INDEX` statement changes, as written.
+fn altered_table(statement: &str) -> Option<&str> {
+    let rest = match statement.strip_prefix("ALTER TABLE ") {
+        Some(rest) => rest,
+        None if statement.starts_with("CREATE ") && statement.contains(" INDEX ") => statement.split_once(" ON ")?.1,
+        None => return None,
+    };
+    let mut quoted = false;
+    let end = rest.find(|c| {
+        quoted ^= c == '"';
+        !quoted && (c == ' ' || c == '(')
+    });
+    rest.get(..end.unwrap_or(rest.len()))
+}
+
 async fn run(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<u64> {
     let done = sqlx::raw_sql(AssertSqlSafe(sql.to_owned())).execute(&mut **conn).await.map_err(map_err)?;
     Ok(done.rows_affected())
@@ -546,8 +568,24 @@ impl Driver for PostgresDriver {
             // Versions without the setting are transactional already.
             let _ = run(&mut conn, "SET autocommit_before_ddl = off").await;
         }
+        // It also locks schemas by default and cannot unlock one from inside a transaction.
+        let mut locked: Vec<String> = Vec::new();
+        if self.engine == Engine::CockroachDb {
+            for table in statements.iter().filter_map(|s| altered_table(s)) {
+                let shown = fetch_on(&mut conn, &format!("SHOW CREATE TABLE {table}")).await;
+                let is_locked = shown.is_ok_and(|set| {
+                    set.rows.iter().flatten().any(|v| matches!(v, Value::Text(t) if t.contains("schema_locked = true")))
+                });
+                if is_locked && !locked.iter().any(|t| t == table) {
+                    locked.push(table.to_owned());
+                }
+            }
+        }
         // A task of its own, so that a dropped caller cannot leave the transaction open.
         let task = tokio::spawn(async move {
+            for table in &locked {
+                run(&mut conn, &format!("ALTER TABLE {table} SET (schema_locked = false)")).await?;
+            }
             run(&mut conn, "BEGIN").await?;
             let mut outcome = Ok(());
             for statement in &statements {
@@ -557,7 +595,14 @@ impl Driver for PostgresDriver {
                 }
             }
             let end = if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" };
-            let ended = run(&mut conn, end).await.map(drop);
+            let mut ended = run(&mut conn, end).await.map(drop);
+            for table in &locked {
+                // A table the changes renamed or dropped has nothing left to lock.
+                let _ = run(&mut conn, &format!("ALTER TABLE IF EXISTS {table} SET (schema_locked = true)")).await;
+            }
+            if outcome.is_err() {
+                ended = Ok(());
+            }
             outcome.and(ended)
         });
         task.await.map_err(|e| DbError::Other(e.to_string()))?
@@ -676,6 +721,14 @@ impl Driver for PostgresDriver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_changed_table_is_read_from_the_statement() {
+        let altered = super::altered_table;
+        assert_eq!(altered(r#"ALTER TABLE "public"."a b" ADD CHECK (x > 0)"#), Some(r#""public"."a b""#));
+        assert_eq!(altered(r#"CREATE UNIQUE INDEX "i" ON "t" ("c")"#), Some(r#""t""#));
+        assert_eq!(altered("CREATE TABLE t (a int)"), None);
+    }
+
     use std::str::FromStr;
 
     use super::*;

@@ -232,7 +232,9 @@ pub async fn designer(driver: &dyn Driver, schema: Option<&str>) {
     let actions = edit::table_diff(&again, &wider, &[]);
     apply(SchemaChange::AlterTable { table: Box::new(again), actions }).await;
     let altered = read().await;
-    assert_ne!(altered.columns[2].data_type, found.columns[2].data_type, "{:?}", altered.columns[2]);
+    // CockroachDB's `int` is already 64 bits, so there the text column is the one that changes.
+    let widened = if driver.kind() == Engine::CockroachDb { 3 } else { 2 };
+    assert_ne!(altered.columns[widened].data_type, found.columns[widened].data_type, "{:?}", altered.columns);
     if checked {
         assert_eq!(altered.checks.len(), 1, "{:?}", altered.checks);
         let mut without = altered.clone();

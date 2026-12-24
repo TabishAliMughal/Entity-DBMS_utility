@@ -119,6 +119,10 @@ async fn a_session_keeps_its_transaction_and_can_be_cancelled() {
     let db = PostgresDriver::connect(options, "127.0.0.1", Duration::from_secs(60)).await.unwrap();
     let mut session = db.session().await.unwrap();
     // A temporary table is only visible to the connection that made it.
+    // CockroachDB keeps temporary tables behind an experimental setting.
+    if db.kind() == Engine::CockroachDb {
+        session.execute("SET experimental_enable_temp_tables = 'on'").await.unwrap();
+    }
     session.execute("CREATE TEMPORARY TABLE sqv_session (n int)").await.unwrap();
     session.execute("BEGIN").await.unwrap();
     let insert = "INSERT INTO sqv_session VALUES (1), (2), (3)";
@@ -134,11 +138,15 @@ async fn a_session_keeps_its_transaction_and_can_be_cancelled() {
     let started = Instant::now();
     let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
     let stop = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A slow CockroachDB node has not listed the query after half a second.
+        let wait = if db.kind() == Engine::CockroachDb { 5000 } else { 500 };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
         db.cancel(&token).await.unwrap();
     };
     let (result, ()) = tokio::join!(session.query("SELECT pg_sleep(30)", opts, out), stop);
     assert!(matches!(result, Err(DbError::Cancelled)), "{result:?}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // CockroachDB finds the query in a cluster-wide list first; either way it ends before the sleep would.
+    let limit = if db.kind() == Engine::CockroachDb { 25 } else { 10 };
+    assert!(started.elapsed() < Duration::from_secs(limit), "{:?}", started.elapsed());
     assert_eq!(batches(&mut *session, "SELECT 1").await.len(), 2);
 }
