@@ -639,7 +639,7 @@ impl Driver for DuckDbDriver {
         .await
     }
 
-    async fn admin(&self) -> Result<Box<dyn Admin>> {
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
         Err(DbError::Unsupported("user administration in DuckDB".into()))
     }
 

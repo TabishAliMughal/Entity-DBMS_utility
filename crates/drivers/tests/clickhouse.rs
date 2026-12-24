@@ -29,12 +29,9 @@ async fn server() {
     let wait = Duration::from_secs(60);
     let db = ClickHouseDriver::connect(options.clone(), wait).await.unwrap();
 
-    // Explain, statistics and administration are later tasks.
     let sample = Sample { three_rows: "SELECT id FROM department ORDER BY id LIMIT 3", table: "employee" };
     let failures = run(&db, &sample).await;
-    let later = |f: &&String| !["stats", "admin"].iter().any(|l| f.starts_with(l));
-    let unexpected: Vec<_> = failures.iter().filter(later).collect();
-    assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(failures.is_empty(), "{failures:?}");
 
     let catalog = db.catalog(&Scope::default()).await.unwrap();
     let employee = table(&catalog, "employee");

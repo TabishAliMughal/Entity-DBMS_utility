@@ -19,6 +19,7 @@ Test servers (Docker), sample data and DDL checks are described in [Local setup]
 
 ## Docs
 - [Using the app](docs/app.md): connections, editor, shortcuts, where data is kept
+- [Diagram engine](docs/diagram.md) and [statistics and administration](docs/statistics.md): library support, not yet in the app
 - [PRD](docs/PRD.md): scope, features, Workbench parity table, UI spec, acceptance criteria
 - [Architecture](docs/ARCHITECTURE.md): stack, workspace layout, driver trait, testing, packaging
 - [Local setup](docs/LOCAL_SETUP.md): running the old Workbench against the local servers, dev prerequisites

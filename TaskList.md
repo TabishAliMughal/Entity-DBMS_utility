@@ -15,8 +15,8 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 2. [x] Toolchain: install rustup + MSVC Build Tools (+ aarch64 target); confirm which gpui and gpui-component git revisions Rusty Files uses, pin them and record in `docs/ARCHITECTURE.md`. **Done when:** `cargo --version` works and pins are recorded. **Depends on:** 1.
 3. [x] Scaffold workspace (`core`, `drivers`, `drivers-extra`, `app`), MIT `LICENSE`, release profile, rustfmt/clippy config, `.gitignore`. **Done when:** `cargo build` succeeds. **Depends on:** 2.
 4. [x] `docker/compose.yml` with the test instances from `docs/LOCAL_SETUP.md` and a start/stop script. **Done when:** `docker compose up` brings up all listed images. **Depends on:** 3.
-5. [ ] Sample schema fixtures per engine family (keys, FKs, composite keys, self reference, views, routines, 100k rows) and a loader script. **Done when:** loaded into local and docker servers and a SQLite and DuckDB file. **Depends on:** 4.
-6. [ ] Confirm SQL Server TCP port on this PC (OQ1) and enable TCP if needed; record in `docs/LOCAL_SETUP.md`. **Depends on:** 1.
+5. [x] Sample schema fixtures per engine family (keys, FKs, composite keys, self reference, views, routines, 100k rows) and a loader script. **Done when:** loaded into local and docker servers and a SQLite and DuckDB file. **Depends on:** 4. _Local MySQL, PostgreSQL and SQL Server loaded 2026-12-24._
+6. [x] Confirm SQL Server TCP port on this PC (OQ1) and enable TCP if needed; record in `docs/LOCAL_SETUP.md`. **Depends on:** 1. _Port 1433, TCP enabled by the user 2026-12-24._
 
 ## Core
 7. [x] `core` models: `Engine`, `Dialect`, `Capabilities`, `ConnectionProfile` (Host/File/Http/Odbc), `Catalog`, `Table`, `Column`, `Index`, `ForeignKey`, `Value`, `DbError`, `SchemaChange`. **Done when:** unit tests pass. **Depends on:** 3.
@@ -37,13 +37,13 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 20. [x] Generic ODBC driver (`odbc-api`): DSN/connection string, metadata-call catalog, reduced Capabilities. **Depends on:** 8, 5.
 21. [x] Connection layer: TLS modes, SSH tunnel (russh), pooling, reconnect, timeouts, keyring storage, profile TOML store, recent files. **Done when:** connects through TLS and a tunnel on the server engines and opens SQLite/DuckDB files. **Depends on:** 11, 12, 13, 14.
 22. [ ] Explain in each driver (JSON/XML/text plan parsed into a common plan tree). **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18. _Built 2026-12-24 and verified on SQLite, DuckDB, libSQL, PostgreSQL, CockroachDB, MySQL, MariaDB, TiDB, SQL Server, ClickHouse and Oracle. Snowflake, D1 and Redshift untested (no account); YugabyteDB not rerun._
-23. [ ] Stats queries per engine (sizes, row counts, index usage, top queries, server status, sessions, locks), returning "prerequisite missing" where needed. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18.
-24. [ ] Admin queries per engine with `has_users` (users/roles/privileges, variables, process list, kill, maintenance commands). **Depends on:** 11, 12, 13, 16, 17, 18.
+23. [ ] Stats queries per engine (sizes, row counts, index usage, top queries, server status, sessions, locks), returning "prerequisite missing" where needed. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 18. _Queries built 2026-12-24 and run on MySQL, MariaDB, PostgreSQL, CockroachDB, SQL Server, Oracle and ClickHouse; Snowflake and Redshift never run, D1 untested; SQLite and DuckDB give only what their files hold._
+24. [ ] Admin queries per engine with `has_users` (users/roles/privileges, variables, process list, kill, maintenance commands). **Depends on:** 11, 12, 13, 16, 17, 18. _Built 2026-12-24 and run on MySQL, MariaDB, PostgreSQL, CockroachDB, SQL Server, Oracle and ClickHouse; Snowflake never run._
 
 ## Diagram engine
-25. [ ] Diagram model from `Catalog` (tables, columns, edges, cardinality, inferred relations) and layered auto layout with grid fallback; 200 tables under 2 s. **Depends on:** 7.
-26. [ ] SVG writer and PNG export (resvg) from the scene model. **Depends on:** 25.
-27. [ ] Join-path finder and visual join query builder logic. **Depends on:** 25.
+25. [x] Diagram model from `Catalog` (tables, columns, edges, cardinality, inferred relations) and layered auto layout with grid fallback; 200 tables under 2 s. **Depends on:** 7.
+26. [x] SVG writer and PNG export (resvg) from the scene model. **Depends on:** 25.
+27. [x] Join-path finder and visual join query builder logic. **Depends on:** 25.
 
 ## App shell and UI
 28. [x] App shell: window, theme system (dark first from the sampled tokens, then light), tab strip, nav bar, sidebar, status bar, inspector, command palette, settings storage, session restore. **Depends on:** 3, 1.

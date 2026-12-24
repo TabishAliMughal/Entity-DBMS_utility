@@ -517,7 +517,7 @@ impl Driver for OdbcDriver {
         Err(DbError::Unsupported(format!("{kind:?} statistics over ODBC")))
     }
 
-    async fn admin(&self) -> Result<Box<dyn Admin>> {
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
         Err(DbError::Unsupported("administration over ODBC".into()))
     }
 

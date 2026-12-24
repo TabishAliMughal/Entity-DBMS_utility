@@ -135,6 +135,8 @@ pub struct DataSet {
 #[async_trait]
 pub trait Admin: Send + Sync {
     async fn users(&self) -> Result<DataSet>;
+    /// What one user or role has been granted.
+    async fn privileges(&self, user: &str) -> Result<DataSet>;
     async fn variables(&self) -> Result<DataSet>;
     async fn processes(&self) -> Result<DataSet>;
     async fn kill(&self, process_id: &str) -> Result<()>;
@@ -192,6 +194,6 @@ pub trait Driver: Send + Sync {
     }
 
     async fn stats(&self, kind: StatKind) -> Result<DataSet>;
-    async fn admin(&self) -> Result<Box<dyn Admin>>;
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>>;
     async fn cancel(&self, token: &CancelToken) -> Result<()>;
 }

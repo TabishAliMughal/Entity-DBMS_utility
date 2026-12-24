@@ -407,11 +407,11 @@ impl Driver for ClickHouseDriver {
     }
 
     async fn stats(&self, kind: StatKind) -> Result<DataSet> {
-        Err(DbError::Unsupported(format!("{kind:?} statistics are not implemented yet")))
+        crate::admin::stats(self, kind).await
     }
 
-    async fn admin(&self) -> Result<Box<dyn Admin>> {
-        Err(DbError::Unsupported("administration is not implemented yet".into()))
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
+        Ok(Box::new(crate::admin::SqlAdmin(self)))
     }
 
     async fn cancel(&self, token: &CancelToken) -> Result<()> {

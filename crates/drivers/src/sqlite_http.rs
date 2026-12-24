@@ -349,7 +349,7 @@ impl Driver for SqliteHttpDriver {
         sqlite::stats(self, kind).await
     }
 
-    async fn admin(&self) -> Result<Box<dyn Admin>> {
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
         Err(DbError::Unsupported("user administration on this engine".into()))
     }
 

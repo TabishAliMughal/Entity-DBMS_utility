@@ -8018,6 +8018,7 @@ dependencies = [
  "csv",
  "futures-core",
  "futures-util",
+ "resvg",
  "rust_xlsxwriter",
  "serde",
  "serde_json",

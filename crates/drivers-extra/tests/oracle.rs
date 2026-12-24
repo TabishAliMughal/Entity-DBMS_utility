@@ -41,13 +41,32 @@ async fn server() {
     let db = OracleDriver::connect(options.clone(), wait).await.unwrap();
     println!("{}", db.ping().await.unwrap().version);
 
-    // Explain, statistics and administration are later tasks.
     let sample =
         Sample { three_rows: "SELECT id FROM department ORDER BY id FETCH FIRST 3 ROWS ONLY", table: "employee" };
     let failures = run(&db, &sample).await;
-    let later = |f: &&String| !["stats", "admin"].iter().any(|l| f.starts_with(l));
-    let unexpected: Vec<_> = failures.iter().filter(later).collect();
-    assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(failures.is_empty(), "{failures:?}");
+
+    for kind in [
+        StatKind::Sizes,
+        StatKind::RowCounts,
+        StatKind::IndexUsage,
+        StatKind::TopQueries,
+        StatKind::Sessions,
+        StatKind::Locks,
+    ] {
+        match db.stats(kind).await {
+            Ok(set) => println!("{kind:?}: {} rows", set.rows.len()),
+            Err(e @ DbError::PrerequisiteMissing(_)) => println!("{kind:?}: {e}"),
+            Err(e) => panic!("{kind:?}: {e}"),
+        }
+    }
+    let admin = db.admin().await.unwrap();
+    for set in [admin.privileges("SQV_SAMPLE").await, admin.variables().await] {
+        assert!(matches!(set, Ok(_) | Err(DbError::PrerequisiteMissing(_))), "{set:?}");
+    }
+    for (label, sql) in sqv_drivers::admin::maintenance(Engine::Oracle, Some("SQV_SAMPLE"), "DEPARTMENT") {
+        db.execute(&sql).await.unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
 
     let catalog = db.catalog(&Scope::default()).await.unwrap();
     let employee = table(&catalog, "employee");

@@ -1,5 +1,6 @@
 //! Database drivers. One module per engine family; all implement `sqv_core::Driver`.
 
+pub mod admin;
 mod clickhouse;
 mod common;
 mod connect;

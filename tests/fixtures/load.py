@@ -4,14 +4,18 @@
 Usage: python tests/fixtures/load.py [--dir OUT] [target ...]   (no target = all)
 Server targets are the service names in docker/compose.yml (start them first with docker/test-db.ps1).
 Each load drops and recreates the `sqv_sample` database, only inside those containers.
+The `local-postgres`, `local-mysql` and `local-mssql` targets create `sqv_sample` on the servers installed
+on this PC and fail if it already exists. Set PSQL, MYSQL_CLIENT or SQLCMD when a client is not on PATH.
 The DuckDB file needs `pip install duckdb`.
 """
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -89,6 +93,39 @@ EXIT
     run(target, f'sqlplus -s -l {DB}/"$ORACLE_PASSWORD"@//localhost/FREEPDB1', sql("oracle"))
 
 
+def host(command, text):
+    result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise RuntimeError(result.stdout.decode(errors="replace")[-2000:])
+
+
+# The servers installed on this PC hold real databases: these only ever CREATE, so an existing
+# sqv_sample makes the load fail instead of being dropped.
+def load_local_postgres(_target):
+    # Password, when the server asks: PGPASSWORD or pgpass.conf.
+    psql = [os.environ.get("PSQL", "psql"), "-w", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", "postgres"]
+    host([*psql, "-d", "postgres"], f"CREATE DATABASE {DB};\n")
+    host([*psql, "-d", DB], sql("postgres") + sql("postgres.routines"))
+
+
+def load_local_mysql(_target):
+    # Password: MYSQL_PWD (the client reads it), or a user option file.
+    client = [os.environ.get("MYSQL_CLIENT", "mysql"), "-h", "127.0.0.1", "-uroot"]
+    host(client, f"CREATE DATABASE {DB};\nUSE {DB};\n{sql('mysql')}{sql('mysql.routines')}")
+
+
+def load_local_mssql(_target):
+    # Windows authentication on the default instance.
+    client = [os.environ.get("SQLCMD", "sqlcmd"), "-C", "-b", "-E", "-S", "localhost", "-i"]
+    script = Path(tempfile.mkdtemp(dir=os.environ.get("SQV_TEST_DIR"))) / "load.sql"
+    script.write_text(f"CREATE DATABASE {DB};\nGO\nUSE {DB};\nGO\n{sql('mssql')}", encoding="utf-8")
+    try:
+        host([*client, str(script)], "")
+    finally:
+        script.unlink()
+        script.parent.rmdir()
+
+
 def statements(script):
     buffer = ""
     for line in script.splitlines(keepends=True):
@@ -139,19 +176,21 @@ LOADERS = {
     "postgres": load_postgres, "cockroach": load_postgres, "yugabyte": load_postgres,
     "mssql": load_mssql, "clickhouse": load_clickhouse, "oracle": load_oracle, "libsql": load_libsql,
 }
+# Never part of "all": they must be named.
+LOCAL = {"local-postgres": load_local_postgres, "local-mysql": load_local_mysql, "local-mssql": load_local_mssql}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("targets", nargs="*", choices=[[], *SERVERS, "sqlite", "duckdb"])
+    parser.add_argument("targets", nargs="*", choices=[[], *SERVERS, *LOCAL, "sqlite", "duckdb"])
     parser.add_argument("--dir", type=Path, default=HERE.parents[1] / "target", help="folder for the database files")
     args = parser.parse_args()
     args.dir.mkdir(parents=True, exist_ok=True)
     failed = []
     for target in args.targets or [*SERVERS, "sqlite", "duckdb"]:
         try:
-            if target in LOADERS:
-                LOADERS[target](target)
+            if target in LOADERS or target in LOCAL:
+                (LOADERS | LOCAL)[target](target)
             else:
                 {"sqlite": load_sqlite, "duckdb": load_duckdb}[target](args.dir)
             print(f"loaded {target}")

@@ -42,12 +42,9 @@ async fn server() {
     let info = db.ping().await.unwrap();
     println!("{:?} {}", info.flavour, info.version);
 
-    // Explain, statistics and administration are later tasks.
     let sample = Sample { three_rows: "SELECT TOP 3 id FROM department ORDER BY id", table: "employee" };
     let failures = run(db, &sample).await;
-    let unexpected: Vec<_> =
-        failures.iter().filter(|f| !["stats", "admin"].iter().any(|later| f.starts_with(later))).collect();
-    assert!(unexpected.is_empty(), "{unexpected:?}");
+    assert!(failures.is_empty(), "{failures:?}");
 
     let catalog = db.catalog(&Scope::default()).await.unwrap();
     let employee = table(&catalog, "employee");

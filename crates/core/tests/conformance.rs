@@ -40,7 +40,7 @@ impl Driver for Fake {
     async fn stats(&self, _: StatKind) -> Result<DataSet> {
         Err(DbError::PrerequisiteMissing("extension".into()))
     }
-    async fn admin(&self) -> Result<Box<dyn Admin>> {
+    async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
         Err(DbError::Unsupported("admin".into()))
     }
     async fn cancel(&self, token: &CancelToken) -> Result<()> {
