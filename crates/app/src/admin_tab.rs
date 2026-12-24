@@ -484,8 +484,11 @@ impl Render for AdminTab {
             Section::Variables => {
                 Some(tool::bar(cx).child(field(&self.variable, 260.)).child(field(&self.value, 260.)).child(
                     button("set", "Change").on_click(cx.listener(|this, _, _, cx| {
-                        let statements =
-                            variable_sql(this.ctx.engine, &tool::text(&this.variable, cx), &tool::text(&this.value, cx));
+                        let statements = variable_sql(
+                            this.ctx.engine,
+                            &tool::text(&this.variable, cx),
+                            &tool::text(&this.value, cx),
+                        );
                         this.propose(statements, cx);
                     })),
                 ))
