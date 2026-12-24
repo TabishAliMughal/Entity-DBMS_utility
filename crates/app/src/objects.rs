@@ -10,6 +10,11 @@ pub enum Node {
     Connection(String),
     /// A heading with no actions.
     Group,
+    Schema {
+        connection: String,
+        name: String,
+        loaded: bool,
+    },
     Object {
         connection: String,
         object: ObjectRef,
@@ -45,11 +50,12 @@ pub fn build(
     catalog: &Catalog,
     filter: &str,
     open: &HashSet<String>,
+    unloaded: &[String],
     nodes: &mut HashMap<String, Node>,
 ) -> Vec<Item> {
     let filter = filter.to_lowercase();
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
-    let single = catalog.schemas.len() == 1;
+    let single = catalog.schemas.len() == 1 && unloaded.is_empty();
     let mut schemas = Vec::new();
     for schema in &catalog.schemas {
         let base = format!("{connection}/{}", schema.name);
@@ -107,8 +113,9 @@ pub fn build(
         if single {
             return groups;
         }
-        if !groups.is_empty() {
-            nodes.insert(base.clone(), Node::Group);
+        if !groups.is_empty() || !unloaded.is_empty() {
+            let node = Node::Schema { connection: connection.into(), name: schema.name.clone(), loaded: true };
+            nodes.insert(base.clone(), node);
             let expanded = !filter.is_empty() || matches!(schema.name.as_str(), "main" | "public" | "dbo");
             schemas.push(Item {
                 id: base,
@@ -120,6 +127,14 @@ pub fn build(
             });
         }
     }
+    for name in unloaded {
+        let id = format!("{connection}/{name}");
+        nodes.insert(id.clone(), Node::Schema { connection: connection.into(), name: name.clone(), loaded: false });
+        // Stands in until the schema is opened and read.
+        let children = vec![Item { id: format!("{id}//"), label: "Loading…".into(), ..Default::default() }];
+        schemas.push(Item { id, label: name.clone(), folder: true, children, ..Default::default() });
+    }
+    schemas.sort_by(|a, b| a.label.cmp(&b.label));
     schemas
 }
 
@@ -230,15 +245,19 @@ mod tests {
         };
         let mut nodes = HashMap::new();
         let mut open = HashSet::new();
-        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], &mut nodes);
         assert_eq!(tree[0].children[0].children[0].label, "…");
         open.insert("c/main/table/Employee".to_owned());
-        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], &mut nodes);
         assert_eq!(tree.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Tables", "Views"]);
         assert_eq!(tree[0].children[0].children[0].detail, "int  PK");
         assert!(matches!(&nodes[&tree[0].children[1].id], Node::Object { object, .. } if object.name == "project"));
 
-        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &open, &mut nodes);
+        let lazy = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &["audit".into()], &mut nodes);
+        assert_eq!(lazy.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["audit", "main"]);
+        assert!(matches!(nodes["c/audit"], Node::Schema { loaded: false, .. }));
+
+        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &open, &[], &mut nodes);
         assert_eq!(tree[0].children.len(), 1);
         assert!(tree[1].expanded);
     }

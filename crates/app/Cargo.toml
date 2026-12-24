@@ -27,3 +27,6 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+embed-resource = "3"

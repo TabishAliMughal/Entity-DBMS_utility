@@ -3,6 +3,7 @@
 pub mod conformance;
 pub mod ddl;
 pub mod diagram;
+pub mod edit;
 pub mod sql;
 pub mod transfer;
 

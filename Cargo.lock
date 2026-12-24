@@ -7995,6 +7995,7 @@ name = "sqv-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "futures-util",
  "gpui-kit",
  "lsp-types",

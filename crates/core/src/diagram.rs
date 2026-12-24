@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use crate::{Catalog, DbError, Dialect, FkAction, Result, Table};
 
-const HEADER: f32 = 30.0;
-const ROW: f32 = 20.0;
+pub const HEADER: f32 = 30.0;
+pub const ROW: f32 = 20.0;
 const GAP_X: f32 = 90.0;
 const GAP_Y: f32 = 30.0;
 const MARGIN: f32 = 40.0;
@@ -440,21 +440,8 @@ impl Scene {
 
     /// The SVG drawn `scale` times its size.
     pub fn png(&self, notation: Notation, dark: bool, scale: f32) -> Result<Vec<u8>> {
-        use resvg::{tiny_skia, usvg};
-
         let (width, height) = self.size();
-        let (w, h) = ((width * scale).ceil(), (height * scale).ceil());
-        if scale.is_nan() || scale <= 0.0 || f64::from(w) * f64::from(h) > MAX_PIXELS {
-            return Err(DbError::Other(format!("a {w} by {h} pixel picture is too large; choose a smaller scale")));
-        }
-        let mut options = usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let tree =
-            usvg::Tree::from_str(&self.svg(notation, dark), &options).map_err(|e| DbError::Other(e.to_string()))?;
-        let mut pixels =
-            tiny_skia::Pixmap::new(w as u32, h as u32).ok_or_else(|| DbError::Other("the picture is empty".into()))?;
-        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
-        pixels.encode_png().map_err(|e| DbError::Other(e.to_string()))
+        svg_png(&self.svg(notation, dark), width, height, scale)
     }
 
     fn describe(&self, e: &Edge) -> String {
@@ -670,6 +657,23 @@ fn edge(
         on_update,
         inferred,
     }
+}
+
+/// An SVG picture of `width` by `height` drawn `scale` times as large.
+pub fn svg_png(svg: &str, width: f32, height: f32, scale: f32) -> Result<Vec<u8>> {
+    use resvg::{tiny_skia, usvg};
+
+    let (w, h) = ((width * scale).ceil(), (height * scale).ceil());
+    if scale.is_nan() || scale <= 0.0 || f64::from(w) * f64::from(h) > MAX_PIXELS {
+        return Err(DbError::Other(format!("a {w} by {h} pixel picture is too large; choose a smaller scale")));
+    }
+    let mut options = usvg::Options::default();
+    options.fontdb_mut().load_system_fonts();
+    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| DbError::Other(e.to_string()))?;
+    let mut pixels =
+        tiny_skia::Pixmap::new(w as u32, h as u32).ok_or_else(|| DbError::Other("the picture is empty".into()))?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
+    pixels.encode_png().map_err(|e| DbError::Other(e.to_string()))
 }
 
 /// Middle of the row of `column`, or of the header.

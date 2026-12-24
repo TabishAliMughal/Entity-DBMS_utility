@@ -20,21 +20,31 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sqv_core::transfer::{InsertTarget, TextOptions, export};
 use sqv_core::{
-    Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, QueryOpts, SchemaChange, Scope, Table, TableAction,
-    Target, ddl,
+    Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, QueryOpts, Schema, SchemaChange, Scope, Table,
+    TableAction, Target, ddl,
 };
 use sqv_drivers::store::{self, Store};
-use sqv_drivers::{Connection, Secrets};
+use sqv_drivers::{Connection, Secrets, schemas, update};
 use sqv_drivers_extra::{connect, set_oracle_client_dir};
 
+use crate::admin_tab::AdminTab;
+use crate::charts::Charts;
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
 use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
+use crate::data_tab::DataTab;
+use crate::designer::Designer;
+use crate::diagram_view::DiagramView;
+use crate::finder::{Compare, Search, Side};
 use crate::grid::CopyCell;
+use crate::object_editor::{Kind, ObjectEditor};
 use crate::objects::{self, Node};
 use crate::query::{
     FormatSql, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, ToggleComment, format_of,
     home,
 };
+use crate::structure::Structure;
+use crate::tool::{Ctx, ToolEvent};
+use crate::wizard::Wizard;
 use crate::{icon, rt, theme, workbench};
 
 actions!(shell, [Palette, NewQuery, CloseTab, NextTab, ToggleSidebar, ToggleInspector, OpenSettings, ClosePalette]);
@@ -66,6 +76,14 @@ enum TabKind {
     Query(Entity<QueryTab>),
     Connection(Entity<ConnectionForm>),
     Settings,
+    /// A tool of one connection: data editor, designer, diagram and the like.
+    Tool {
+        view: AnyView,
+        connection: String,
+        icon: &'static str,
+        /// Closing the tab would lose edits.
+        dirty: bool,
+    },
 }
 
 struct TabState {
@@ -78,6 +96,8 @@ struct TabState {
 struct Live {
     connection: Option<Arc<Connection>>,
     catalog: Arc<Catalog>,
+    /// Schemas not read yet; they are read when opened in the tree.
+    unloaded: Vec<String>,
     version: String,
     busy: bool,
     error: Option<String>,
@@ -92,6 +112,8 @@ struct Inspected {
 
 #[derive(Clone)]
 enum Act {
+    Tool(Tool, String, String, String),
+    LoadSchema(String, String),
     NewQuery(Option<String>),
     NewConnection,
     Settings,
@@ -109,6 +131,22 @@ enum Act {
     DeleteSnippet(String),
     ImportWorkbench,
     Export(String, ObjectRef),
+    CheckUpdate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    Data,
+    Design,
+    NewTable,
+    Diagram,
+    Object(Kind),
+    Structure,
+    Charts,
+    Admin,
+    Import,
+    Search,
+    Compare,
 }
 
 /// The open command palette and its commands.
@@ -218,6 +256,12 @@ impl Shell {
         };
         let expanded = cx.subscribe(&shell.tree, |this, _, event: &tree::TreeEvent, cx| {
             if let tree::TreeEvent::Expanded(id) = event
+                && let Some(Node::Schema { connection, name, loaded: false }) = this.nodes.get(id.as_str())
+            {
+                let (connection, name) = (connection.clone(), name.clone());
+                this.load_schema(connection, name, cx);
+            }
+            if let tree::TreeEvent::Expanded(id) = event
                 && matches!(this.nodes.get(id.as_str()), Some(Node::Object { object, .. }) if object.kind == ObjectKind::Table)
                 && this.opened.insert(id.to_string())
             {
@@ -297,6 +341,7 @@ impl Shell {
     fn current_connection(&self, cx: &App) -> Option<String> {
         match &self.tabs[self.active].kind {
             TabKind::Query(query) => query.read(cx).connection_id.clone(),
+            TabKind::Tool { connection, .. } => Some(connection.clone()),
             _ => self.inspected.as_ref().map(|i| i.connection.clone()),
         }
     }
@@ -523,8 +568,23 @@ impl Shell {
             };
             let connection = connect(&profile, &secrets, &data::known_hosts_file()).await?;
             let info = connection.driver.ping().await?;
-            let catalog = connection.driver.catalog(&Scope::default()).await?;
-            Ok::<_, sqv_core::DbError>((connection, info, catalog))
+            // Where there are several schemas only the current one is read now.
+            let (names, current) = schemas::schemas(connection.driver.as_ref()).await?;
+            let lazy = names.len() > 1;
+            let (catalog, unloaded) = if lazy {
+                let catalog = match &current {
+                    Some(schema) => {
+                        let scope = Scope { database: None, schema: Some(schema.clone()) };
+                        connection.driver.catalog(&scope).await?
+                    }
+                    None => Catalog::default(),
+                };
+                let unloaded = names.into_iter().filter(|n| Some(n) != current.as_ref()).collect();
+                (catalog, unloaded)
+            } else {
+                (connection.driver.catalog(&Scope::default()).await?, Vec::new())
+            };
+            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded))
         });
         cx.spawn(async move |this, cx| {
             let done = task.await;
@@ -533,7 +593,8 @@ impl Shell {
                 let Some(live) = this.live.get_mut(&id).filter(|l| l.busy) else { return };
                 live.busy = false;
                 match done {
-                    Ok(Ok((connection, info, catalog))) => {
+                    Ok(Ok((connection, info, catalog, unloaded))) => {
+                        live.unloaded = unloaded;
                         live.connection = Some(Arc::new(connection));
                         live.version = info.version;
                         live.catalog = Arc::new(catalog);
@@ -566,20 +627,305 @@ impl Shell {
         self.rebuild_tree(cx);
     }
 
+    /// Reads again what has been read: everything, or the schemas opened so far.
     fn load_catalog(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(connection) = self.live.get(&id).and_then(|l| l.connection.clone()) else { return };
-        let task = rt().spawn(async move { connection.driver.catalog(&Scope::default()).await });
+        let Some(live) = self.live.get(&id) else { return };
+        let Some(connection) = live.connection.clone() else { return };
+        let lazy = !live.unloaded.is_empty();
+        let loaded: Vec<String> = live.catalog.schemas.iter().map(|s| s.name.clone()).collect();
+        let task = rt().spawn(async move {
+            let driver = connection.driver.as_ref();
+            let (names, _) = schemas::schemas(driver).await?;
+            if !lazy && names.len() <= loaded.len().max(1) {
+                return Ok((driver.catalog(&Scope::default()).await?, Vec::new()));
+            }
+            let mut catalog = Catalog::default();
+            for schema in names.iter().filter(|n| loaded.contains(n)) {
+                let scope = Scope { database: None, schema: Some(schema.clone()) };
+                merge(&mut catalog, driver.catalog(&scope).await?);
+            }
+            let unloaded = names.into_iter().filter(|n| !loaded.contains(n)).collect();
+            Ok::<_, sqv_core::DbError>((catalog, unloaded))
+        });
         cx.spawn(async move |this, cx| {
             let done = task.await;
             this.update(cx, |this, cx| {
                 match (done, this.live.get_mut(&id)) {
-                    (Ok(Ok(catalog)), Some(live)) => live.catalog = Arc::new(catalog),
+                    (Ok(Ok((catalog, unloaded))), Some(live)) => {
+                        live.catalog = Arc::new(catalog);
+                        live.unloaded = unloaded;
+                    }
                     (Ok(Err(e)), _) => this.message = e.to_string(),
                     _ => {}
                 }
                 this.bind_all(cx);
                 this.rebuild_tree(cx);
             })
+        })
+        .detach();
+    }
+
+    fn load_schema(&mut self, id: String, schema: String, cx: &mut Context<Self>) {
+        let Some(connection) = self.live.get(&id).and_then(|l| l.connection.clone()) else { return };
+        let scope = Scope { database: None, schema: Some(schema.clone()) };
+        let task = rt().spawn(async move { connection.driver.catalog(&scope).await });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            this.update(cx, |this, cx| {
+                match (done, this.live.get_mut(&id)) {
+                    (Ok(Ok(found)), Some(live)) if live.unloaded.contains(&schema) => {
+                        live.unloaded.retain(|n| *n != schema);
+                        let mut catalog = live.catalog.as_ref().clone();
+                        // A schema without objects still gets its heading.
+                        if found.schemas.is_empty() {
+                            catalog.schemas.push(Schema { name: schema.clone(), ..Default::default() });
+                        }
+                        merge(&mut catalog, found);
+                        live.catalog = Arc::new(catalog);
+                    }
+                    (Ok(Err(e)), _) => this.message = e.to_string(),
+                    _ => {}
+                }
+                this.bind_all(cx);
+                this.rebuild_tree(cx);
+            })
+        })
+        .detach();
+    }
+
+    // Tools
+
+    fn tool_ctx(&self, id: &str) -> Option<Ctx> {
+        let profile = self.profile(id)?;
+        let live = self.live.get(id)?;
+        Some(Ctx {
+            id: id.to_owned(),
+            connection: live.connection.clone()?,
+            engine: profile.engine,
+            dialect: profile.engine.dialect(),
+            read_only: profile.read_only,
+            catalog: live.catalog.clone(),
+        })
+    }
+
+    /// The tools that work on a schema of the connection.
+    fn schema_tools(&self, id: &str) -> Option<Vec<(&'static str, Tool)>> {
+        let ctx = self.tool_ctx(id)?;
+        let admin = if ctx.driver().capabilities().has_users { "Administration" } else { "Settings and maintenance" };
+        let mut found = vec![
+            ("New table", Tool::NewTable),
+            ("ER diagram", Tool::Diagram),
+            ("Structure", Tool::Structure),
+            ("Statistics", Tool::Charts),
+            (admin, Tool::Admin),
+            ("Import and backup", Tool::Import),
+            ("Search data", Tool::Search),
+            ("Compare schema", Tool::Compare),
+        ];
+        found.extend(Kind::available(ctx.engine).into_iter().map(|kind| {
+            let label = match kind {
+                Kind::Database => "Databases and schemas",
+                Kind::View => "New view",
+                Kind::Routine => "New routine",
+                Kind::Trigger => "New trigger",
+                Kind::Sequence => "New sequence",
+                Kind::Event => "New event",
+            };
+            (label, Tool::Object(kind))
+        }));
+        Some(found)
+    }
+
+    fn side(&self, id: &str, schema: &str) -> Option<Side> {
+        let label = match schema {
+            "" => self.profile(id)?.name.clone(),
+            schema => format!("{} / {schema}", self.profile(id)?.name),
+        };
+        Some(Side { label, ctx: self.tool_ctx(id)?, schema: schema.to_owned() })
+    }
+
+    /// Every loaded schema of every open connection.
+    fn sides(&self) -> Vec<Side> {
+        self.store
+            .connections
+            .iter()
+            .filter_map(|p| Some((p, self.live.get(&p.id)?)))
+            .flat_map(|(p, live)| live.catalog.schemas.iter().filter_map(|s| self.side(&p.id, &s.name)))
+            .collect()
+    }
+
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        let task = rt().spawn(update::latest_release());
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            this.update(cx, |this, cx| {
+                let current = env!("CARGO_PKG_VERSION");
+                this.message = match done {
+                    Ok(Ok(Some(latest))) if latest != current => {
+                        cx.open_url("https://github.com/TabishAliMughal/Entity-SQLViewer_utility/releases/latest");
+                        format!("Version {latest} is available; this is {current}.")
+                    }
+                    Ok(Ok(Some(_))) => format!("Version {current} is the newest."),
+                    Ok(Ok(None)) => "No release has been published yet.".into(),
+                    Ok(Err(e)) => format!("Cannot check for updates: {e}"),
+                    Err(e) => e.to_string(),
+                };
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// `public`, `dbo`, `main` or else the first schema that has been read.
+    fn default_schema(&self, id: &str) -> Option<String> {
+        let schemas = &self.live.get(id)?.catalog.schemas;
+        let usual = schemas.iter().find(|s| ["public", "dbo", "main"].contains(&s.name.as_str()));
+        Some(usual.or_else(|| schemas.first()).map(|s| s.name.clone()).unwrap_or_default())
+    }
+
+    fn open_tool(
+        &mut self,
+        tool: Tool,
+        id: String,
+        schema: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ctx) = self.tool_ctx(&id) else { return };
+        match tool {
+            Tool::Data => {
+                let Some(table) = ctx.table(&schema, &name).cloned() else { return };
+                let view = cx.new(|cx| DataTab::new(ctx, table, window, cx));
+                self.add_tool(format!("{name} data"), "table", id, view, window, cx);
+            }
+            Tool::Design | Tool::NewTable => {
+                let table = ctx.table(&schema, &name).cloned();
+                if tool == Tool::Design && table.is_none() {
+                    return;
+                }
+                let title = if tool == Tool::Design { format!("Design {name}") } else { "New table".into() };
+                let view = cx.new(|cx| Designer::new(ctx, schema, table, window, cx));
+                self.add_tool(title, "columns-2", id, view, window, cx);
+            }
+            Tool::Diagram => {
+                let focus = (!name.is_empty()).then_some(name);
+                let title = format!("Diagram {schema}");
+                let view = cx.new(|cx| DiagramView::new(ctx, schema, focus, window, cx));
+                self.add_tool(title, "workflow", id, view, window, cx);
+            }
+            Tool::Structure => {
+                let view = cx.new(|_| Structure::new(ctx, schema.clone()));
+                self.add_tool(format!("Structure {schema}"), "layout-dashboard", id, view, window, cx);
+            }
+            Tool::Charts => {
+                let view = cx.new(|cx| Charts::new(ctx, window, cx));
+                self.add_tool("Statistics".into(), "chart-pie", id, view, window, cx);
+            }
+            Tool::Admin => {
+                let view = cx.new(|cx| AdminTab::new(ctx, schema, window, cx));
+                self.add_tool("Administration".into(), "user", id, view, window, cx);
+            }
+            Tool::Import => {
+                let view = cx.new(|cx| Wizard::new(ctx, schema, &name, window, cx));
+                self.add_tool("Import and backup".into(), "hard-drive", id, view, window, cx);
+            }
+            Tool::Search => {
+                let view = cx.new(|cx| Search::new(ctx, schema.clone(), window, cx));
+                self.add_tool(format!("Search {schema}"), "search", id, view, window, cx);
+            }
+            Tool::Compare => {
+                let here = self.side(&id, &schema);
+                let others = self.sides().into_iter().filter(|s| !(s.ctx.id == id && s.schema == schema)).collect();
+                let Some(here) = here else { return };
+                let view = cx.new(|_| Compare::new(here, others));
+                self.add_tool(format!("Compare {schema}"), "replace", id, view, window, cx);
+            }
+            Tool::Object(kind) => {
+                // A name means an existing object of the schema.
+                let existing = (!name.is_empty()).then(|| {
+                    let relation = if kind == Kind::View { ObjectKind::View } else { ObjectKind::Routine };
+                    ObjectRef { schema: Some(schema.clone()), name: name.clone(), kind: relation }
+                });
+                let title = if name.is_empty() { format!("New {}", kind.name()) } else { name };
+                let view = cx.new(|cx| ObjectEditor::new(ctx, kind, &schema, existing, window, cx));
+                self.add_tool(title, "file-code", id, view, window, cx);
+            }
+        }
+    }
+
+    fn add_tool<T: Render + EventEmitter<ToolEvent>>(
+        &mut self,
+        title: String,
+        icon: &'static str,
+        connection: String,
+        view: Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let events = vec![cx.subscribe_in(&view, window, |this, view, event: &ToolEvent, window, cx| {
+            let target = view.entity_id();
+            let index = this
+                .tabs
+                .iter()
+                .position(|t| matches!(&t.kind, TabKind::Tool { view, .. } if view.entity_id() == target));
+            let Some(index) = index else { return };
+            let TabKind::Tool { connection, dirty, .. } = &mut this.tabs[index].kind else { return };
+            let connection = connection.clone();
+            match event {
+                ToolEvent::Sql(sql) => this.new_query(Some(connection), sql.clone(), window, cx),
+                ToolEvent::Run(sql) => {
+                    this.new_query(Some(connection), sql.clone(), window, cx);
+                    if let TabKind::Query(query) = &this.tabs[this.active].kind {
+                        query.clone().update(cx, |query, cx| query.run_when_connected(cx));
+                    }
+                }
+                ToolEvent::Design(schema, table) => {
+                    let tool = if table.is_empty() { Tool::NewTable } else { Tool::Design };
+                    let (schema, table) = (schema.clone(), table.clone());
+                    this.open_tool(tool, connection, schema, table, window, cx);
+                }
+                ToolEvent::SchemaChanged => this.load_catalog(connection, cx),
+                ToolEvent::Dirty(now) => *dirty = *now,
+            }
+            cx.notify();
+        })];
+        let kind = TabKind::Tool { view: view.into(), connection, icon, dirty: false };
+        self.tabs.push(TabState { title, kind, _events: events });
+        self.active = self.tabs.len() - 1;
+        cx.notify();
+    }
+
+    /// Closes a tab, asking first when edits would be lost.
+    fn ask_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.tabs.get(index).map(|t| &t.kind), Some(TabKind::Tool { dirty: true, .. })) {
+            self.close_tab(index, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close and lose the changes?",
+            Some("This tab has edits that were not applied."),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        let view = match &self.tabs[index].kind {
+            TabKind::Tool { view, .. } => view.entity_id(),
+            _ => return,
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let index = this
+                    .tabs
+                    .iter()
+                    .position(|t| matches!(&t.kind, TabKind::Tool { view: v, .. } if v.entity_id() == view));
+                if let Some(index) = index {
+                    this.close_tab(index, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -607,7 +953,7 @@ impl Shell {
             let live = self.live.get(&profile.id);
             let children = live
                 .filter(|l| l.connection.is_some())
-                .map(|l| objects::build(&profile.id, &l.catalog, &filter, &self.opened, &mut nodes))
+                .map(|l| objects::build(&profile.id, &l.catalog, &filter, &self.opened, &l.unloaded, &mut nodes))
                 .unwrap_or_default();
             nodes.insert(profile.id.clone(), Node::Connection(profile.id.clone()));
             let state = match live {
@@ -819,6 +1165,8 @@ impl Shell {
     fn run_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = |this: &Self, id: &str| this.profile(id).map_or(Dialect::Ansi, |p| p.engine.dialect());
         match act {
+            Act::Tool(tool, id, schema, name) => self.open_tool(tool, id, schema, name, window, cx),
+            Act::LoadSchema(id, schema) => self.load_schema(id, schema, cx),
             Act::NewQuery(connection) => self.new_query(connection, String::new(), window, cx),
             Act::NewConnection => self.open_form(None, window, cx),
             Act::Settings => self.open_settings(cx),
@@ -887,6 +1235,7 @@ impl Shell {
                 data::save("snippets.toml", &self.snippets);
             }
             Act::ImportWorkbench => self.import_workbench(cx),
+            Act::CheckUpdate => self.check_update(cx),
             Act::Export(id, object) => self.export_table(id, object, window, cx),
         }
         cx.notify();
@@ -913,6 +1262,7 @@ impl Shell {
             ("Settings".into(), Act::Settings),
             ("Switch light / dark theme".into(), Act::ToggleTheme),
             ("Import MySQL Workbench connections".into(), Act::ImportWorkbench),
+            ("Check for updates".into(), Act::CheckUpdate),
         ];
         for profile in &self.store.connections {
             let (id, name) = (profile.id.clone(), &profile.name);
@@ -921,6 +1271,12 @@ impl Shell {
                     commands.push((format!("New query on {name}"), Act::NewQuery(Some(id.clone()))));
                     commands.push((format!("Refresh {name}"), Act::Refresh(id.clone())));
                     commands.push((format!("Disconnect {name}"), Act::Disconnect(id.clone())));
+                    if let (Some(found), Some(schema)) = (self.schema_tools(&id), self.default_schema(&id)) {
+                        for (label, tool) in found {
+                            let act = Act::Tool(tool, id.clone(), schema.clone(), String::new());
+                            commands.push((format!("{label}: {name}"), act));
+                        }
+                    }
                     for schema in &live.catalog.schemas {
                         let names = schema
                             .tables
@@ -1013,6 +1369,9 @@ impl Shell {
                 TabKind::Home => ("house", None),
                 TabKind::Settings => ("settings", None),
                 TabKind::Connection(_) => ("plug", None),
+                TabKind::Tool { connection, icon, .. } => {
+                    (*icon, self.profile(connection).and_then(|p| color_of(p.color.as_deref())))
+                }
                 TabKind::Query(query) => {
                     let id = query.read(cx).connection_id.clone();
                     let color = id.and_then(|id| self.profile(&id)).and_then(|p| color_of(p.color.as_deref()));
@@ -1031,7 +1390,7 @@ impl Shell {
             shown.suffix(Button::new(("close", i)).icon(icon("close")).ghost().xsmall().mr_1().on_click(cx.listener(
                 move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.close_tab(i, window, cx);
+                    this.ask_close(i, window, cx);
                 },
             )))
         });
@@ -1238,6 +1597,11 @@ impl Shell {
             }
         };
 
+        // What each open connection offers for a schema, and the schema its own menu means.
+        let schema_tools: HashMap<String, Vec<(&'static str, Tool)>> =
+            connected.iter().filter_map(|id| Some((id.clone(), self.schema_tools(id)?))).collect();
+        let defaults: HashMap<String, String> =
+            connected.iter().filter_map(|id| Some((id.clone(), self.default_schema(id)?))).collect();
         let menu_shell = shell.clone();
         let objects = tree::tree(&self.tree, rows).context_menu(move |_, entry, mut menu, _, _| {
             let id = entry.item().id.to_string();
@@ -1248,6 +1612,11 @@ impl Shell {
                         entries.push(("New query", Act::NewQuery(Some(id.clone()))));
                         entries.push(("Refresh", Act::Refresh(id.clone())));
                         entries.push(("Disconnect", Act::Disconnect(id.clone())));
+                        if let (Some(found), Some(schema)) = (schema_tools.get(id), defaults.get(id)) {
+                            entries.extend(found.iter().map(|(label, tool)| {
+                                (*label, Act::Tool(*tool, id.clone(), schema.clone(), String::new()))
+                            }));
+                        }
                     } else {
                         entries.push(("Connect", Act::Connect(id.clone())));
                     }
@@ -1258,8 +1627,38 @@ impl Shell {
                     if is_relation(object.kind) {
                         entries.push(("Select top 1000", Act::SelectTop(id.clone(), object.clone())));
                     }
+                    if object.kind == ObjectKind::Table {
+                        let (schema, name) = (object.schema.clone().unwrap_or_default(), object.name.clone());
+                        entries.push(("Edit data", Act::Tool(Tool::Data, id.clone(), schema.clone(), name.clone())));
+                        entries
+                            .push(("Design table", Act::Tool(Tool::Design, id.clone(), schema.clone(), name.clone())));
+                        entries.push(("Show in diagram", Act::Tool(Tool::Diagram, id.clone(), schema, name)));
+                    }
+                    let editable = match object.kind {
+                        ObjectKind::View => Some(Kind::View),
+                        ObjectKind::Routine => Some(Kind::Routine),
+                        _ => None,
+                    };
+                    if let Some(kind) = editable {
+                        let (schema, name) = (object.schema.clone().unwrap_or_default(), object.name.clone());
+                        entries.push(("Edit definition", Act::Tool(Tool::Object(kind), id.clone(), schema, name)));
+                    }
+                    if object.kind == ObjectKind::Table {
+                        let (schema, name) = (object.schema.clone().unwrap_or_default(), object.name.clone());
+                        entries.push(("Import data…", Act::Tool(Tool::Import, id.clone(), schema, name)));
+                    }
                     if scriptable.contains(&id) {
                         entries.push(("Script as CREATE", Act::Ddl(id, object.clone())));
+                    }
+                }
+                Some(Node::Schema { connection, name, loaded: false }) => {
+                    entries.push(("Load", Act::LoadSchema(connection.clone(), name.clone())));
+                }
+                Some(Node::Schema { connection, name, loaded: true }) => {
+                    if let Some(found) = schema_tools.get(connection) {
+                        entries.extend(found.iter().map(|(label, tool)| {
+                            (*label, Act::Tool(*tool, connection.clone(), name.clone(), String::new()))
+                        }));
                     }
                 }
                 _ => {}
@@ -1755,6 +2154,17 @@ impl Shell {
     }
 }
 
+/// Adds the schemas of `found`, replacing those of the same name.
+fn merge(catalog: &mut Catalog, found: Catalog) {
+    for schema in found.schemas {
+        match catalog.schemas.iter_mut().find(|s| s.name == schema.name) {
+            Some(existing) => *existing = schema,
+            None => catalog.schemas.push(schema),
+        }
+    }
+    catalog.schemas.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
 /// The kind of picture a binary value holds, by its first bytes.
 fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
     match bytes {
@@ -1814,6 +2224,7 @@ impl Render for Shell {
             TabKind::Query(query) => query.clone().into_any_element(),
             TabKind::Connection(form) => form.clone().into_any_element(),
             TabKind::Settings => self.settings_page(cx),
+            TabKind::Tool { view, .. } => view.clone().into_any_element(),
         };
         let main = div()
             .size_full()
@@ -1849,7 +2260,7 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Palette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.new_query(None, String::new(), window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_tab(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.ask_close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 this.active = (this.active + 1) % this.tabs.len();
                 cx.notify();

@@ -18,7 +18,7 @@ async fn fetch_view(driver: &dyn Driver, sql: &str, hint: &str) -> Result<DataSe
 }
 
 /// A statement's whole result.
-async fn fetch(driver: &dyn Driver, sql: &str) -> Result<DataSet> {
+pub(crate) async fn fetch(driver: &dyn Driver, sql: &str) -> Result<DataSet> {
     let mut result = driver.query(sql, QueryOpts::default()).await?;
     let mut rows = Vec::new();
     while let Some(chunk) = poll_fn(|cx| result.rows.as_mut().poll_next(cx)).await {

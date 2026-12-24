@@ -1,0 +1,27 @@
+# Builds the release exe, the portable zip and the installer for each architecture.
+# Usage: powershell -File tools/package.ps1 -Version 26.12.24 -OutDir F:\TrashCache\sqv\release
+param(
+    [Parameter(Mandatory)][ValidatePattern('^\d\d\.\d\d\.\d\d$')][string]$Version,
+    [Parameter(Mandatory)][string]$OutDir,
+    [ValidateSet('x64', 'arm64')][string[]]$Arch = @('x64', 'arm64'),
+    [string]$Iscc = $(if ($env:ISCC) { $env:ISCC } else { 'ISCC.exe' })
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+foreach ($a in $Arch) {
+    $triple = @{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$a]
+    cargo build --release --locked -p sqv-app --target $triple --manifest-path (Join-Path $root 'Cargo.toml')
+    if ($LASTEXITCODE) { throw "build failed for $a" }
+    $built = Join-Path $target "$triple\release"
+    $exe = Join-Path $built 'entity-sql-viewer.exe'
+    # Cargo's newer layout keeps binaries under the profile folder; fail early if it is elsewhere.
+    if (-not (Test-Path $exe)) { throw "no exe at $exe" }
+    Compress-Archive -Force -Path $exe, (Join-Path $root 'LICENSE') -DestinationPath (Join-Path $OutDir "EntitySQLViewer-$Version-$a-portable.zip")
+    & $Iscc /Qp "/DArch=$a" "/DAppVersion=$Version" "/DSourceDir=$built" "/DOutDir=$OutDir" (Join-Path $root 'installer\EntitySQLViewer.iss')
+    if ($LASTEXITCODE) { throw "installer failed for $a" }
+}
+Get-ChildItem $OutDir -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+    Where-Object { $_ -notmatch 'SHA256SUMS' } | Set-Content (Join-Path $OutDir 'SHA256SUMS.txt')
+Get-ChildItem $OutDir | Format-Table Name, Length

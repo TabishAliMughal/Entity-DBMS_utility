@@ -9,12 +9,14 @@ mod http;
 mod mssql;
 mod mysql;
 mod postgres;
+pub mod schemas;
 mod snowflake;
 mod sqlite;
 mod sqlite_ddl;
 mod sqlite_http;
 pub mod store;
 mod tunnel;
+pub mod update;
 
 pub use clickhouse::{ClickHouseDriver, ClickHouseOptions};
 pub use connect::{Connection, Secrets, connect};

@@ -1,14 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod admin_tab;
+mod charts;
 mod complete;
 mod connection;
 mod data;
+mod data_tab;
+mod designer;
+mod diagram_view;
+mod finder;
 mod grid;
+mod object_editor;
 mod objects;
 mod plan;
 mod query;
 mod shell;
+mod structure;
 mod theme;
+mod tool;
+mod wizard;
 mod workbench;
 
 use std::sync::OnceLock;
