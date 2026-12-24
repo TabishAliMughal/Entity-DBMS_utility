@@ -147,6 +147,15 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
 }
 
 /// The statements of `script` with the byte offset at which each one starts.
+/// The only statement of `script`, for callers that put text in front of it.
+pub fn single(d: Dialect, script: &str) -> crate::Result<String> {
+    let mut all = split(d, script);
+    match (all.pop(), all.is_empty()) {
+        (Some(statement), true) => Ok(statement),
+        _ => Err(crate::DbError::Other("explain takes exactly one statement".into())),
+    }
+}
+
 pub fn statements(d: Dialect, script: &str) -> Vec<(usize, String)> {
     let mut from = 0;
     split(d, script)
@@ -245,5 +254,17 @@ mod tests {
             split(Dialect::Oracle, oracle),
             ["BEGIN", "CREATE OR REPLACE FUNCTION f RETURN INT IS BEGIN RETURN 1; END;", "SELECT 4 / 2 FROM dual"]
         );
+    }
+}
+
+#[cfg(test)]
+mod single_tests {
+    use super::*;
+
+    #[test]
+    fn explain_cannot_carry_a_second_statement() {
+        assert_eq!(single(Dialect::Postgres, "SELECT ';';").unwrap(), "SELECT ';'");
+        assert!(single(Dialect::Postgres, "SELECT 1; DELETE FROM t").is_err());
+        assert!(single(Dialect::Postgres, " ").is_err());
     }
 }

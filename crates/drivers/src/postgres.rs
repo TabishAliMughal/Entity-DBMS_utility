@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::common::{
     self, Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes,
 };
+use crate::explain;
 
 const D: Dialect = Dialect::Postgres;
 
@@ -550,8 +551,14 @@ impl Driver for PostgresDriver {
         Ok(Box::new(PgSession { conn, id, running: self.sessions.clone() }))
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        // Both print a text tree and nothing else.
+        let text_only = matches!(self.engine, Engine::CockroachDb | Engine::Redshift);
+        let options = if text_only { "" } else { "(FORMAT JSON) " };
+        let lines: Vec<String> =
+            self.rows(&format!("EXPLAIN {options}{sql}")).await?.iter().map(|r| text(r, 0)).collect();
+        if text_only { Ok(explain::text_plan(&lines)) } else { explain::node_type_json(&lines.concat()) }
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

@@ -9,6 +9,7 @@ use sqv_core::*;
 use tokio::sync::mpsc;
 
 use crate::common::{number, opt, text};
+use crate::explain;
 use crate::http::{self, Remote, RemoteSession, cancellable, map_err};
 
 const D: Dialect = Dialect::ClickHouse;
@@ -385,8 +386,10 @@ impl Driver for ClickHouseDriver {
         Ok(Box::new(RemoteSession(session)))
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        let rows = self.rows(&format!("EXPLAIN json = 1, indexes = 1 {sql}")).await?;
+        explain::node_type_json(&rows.iter().map(|r| text(r, 0)).collect::<String>())
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

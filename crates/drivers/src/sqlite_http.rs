@@ -337,6 +337,7 @@ impl Driver for SqliteHttpDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(Dialect::Sqlite, sql)?;
         Ok(plan_tree(&self.fetch(&format!("EXPLAIN QUERY PLAN {sql}")).await?.rows))
     }
 

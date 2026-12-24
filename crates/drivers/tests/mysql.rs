@@ -28,7 +28,7 @@ async fn server() {
     let sample = Sample { three_rows: "SELECT id FROM department ORDER BY id LIMIT 3", table: "employee" };
     let failures = run(&db, &sample).await;
     let unexpected: Vec<_> =
-        failures.iter().filter(|f| !["explain", "stats", "admin"].iter().any(|later| f.starts_with(later))).collect();
+        failures.iter().filter(|f| !["stats", "admin"].iter().any(|later| f.starts_with(later))).collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
 
     let catalog = db.catalog(&Scope::default()).await.unwrap();

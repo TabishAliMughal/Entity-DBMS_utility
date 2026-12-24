@@ -3,6 +3,7 @@
 mod clickhouse;
 mod common;
 mod connect;
+mod explain;
 mod http;
 mod mssql;
 mod mysql;

@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
 
 use crate::common::{flag, number, opt, text};
+use crate::explain;
 
 const D: Dialect = Dialect::MsSql;
 const IDLE: usize = 4;
@@ -581,8 +582,13 @@ impl Driver for MsSqlDriver {
         task.await.map_err(|e| DbError::Other(e.to_string()))?
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        // Not released: with showplan on it would only describe the next caller's statements.
+        let mut conn = self.conn().await?;
+        fetch_on(&mut conn, "SET SHOWPLAN_XML ON").await?;
+        let rows = fetch_on(&mut conn, &sql).await?;
+        explain::showplan_xml(&rows.first().map(|r| text(r, 0)).unwrap_or_default())
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

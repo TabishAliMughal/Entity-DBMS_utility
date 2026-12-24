@@ -32,7 +32,7 @@ async fn server() {
     // Explain, statistics and administration are later tasks.
     let sample = Sample { three_rows: "SELECT id FROM department ORDER BY id LIMIT 3", table: "employee" };
     let failures = run(&db, &sample).await;
-    let later = |f: &&String| !["explain", "stats", "admin"].iter().any(|l| f.starts_with(l));
+    let later = |f: &&String| !["stats", "admin"].iter().any(|l| f.starts_with(l));
     let unexpected: Vec<_> = failures.iter().filter(later).collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
 

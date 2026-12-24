@@ -286,6 +286,19 @@ fn column_type(row: &Row) -> String {
     }
 }
 
+fn oracle_plan(rows: &[Row], parent: Option<&str>) -> Vec<Plan> {
+    rows.iter()
+        .filter(|r| opt(r, 1).as_deref() == parent)
+        .map(|r| Plan {
+            operation: format!("{} {}", text(r, 2), text(r, 3)).trim_end().to_owned(),
+            detail: text(r, 4),
+            rows: opt(r, 5).and_then(|n| n.parse().ok()),
+            cost: opt(r, 6).and_then(|n| n.parse().ok()),
+            children: oracle_plan(rows, Some(&text(r, 0))),
+        })
+        .collect()
+}
+
 fn read_catalog(conn: &Connection, scope: &Scope) -> Result<Catalog> {
     let owner = match &scope.schema {
         Some(schema) => schema.clone(),
@@ -631,8 +644,19 @@ impl Driver for OracleDriver {
         Ok(Box::new(OracleSession { inner: self.inner.clone(), conn: Arc::new(conn), transaction: false }))
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        self.with(move |conn| {
+            fetch(conn, &format!("EXPLAIN PLAN SET STATEMENT_ID = 'sqv' FOR {sql}"))?;
+            // `keep` rolls the plan rows back.
+            let rows = fetch(
+                conn,
+                "SELECT id, parent_id, operation, options, object_name, cardinality, cost FROM plan_table \
+                 WHERE statement_id = 'sqv' ORDER BY id",
+            )?;
+            Ok(Plan { operation: "QUERY".into(), children: oracle_plan(&rows, None), ..Default::default() })
+        })
+        .await
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

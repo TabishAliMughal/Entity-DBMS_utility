@@ -17,6 +17,7 @@ use sqv_core::{
 use tokio::sync::mpsc;
 
 use crate::common::{Lease, Sessions, flag, map_err, number, opt, row_stream, session_query, text, text_or_bytes};
+use crate::explain;
 
 const D: Dialect = Dialect::MySql;
 const READ_ONLY: &str = "SET SESSION TRANSACTION READ ONLY";
@@ -436,8 +437,15 @@ impl Driver for MySqlDriver {
         Ok(Box::new(MySqlSession { conn, id, running: self.sessions.clone() }))
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        if self.engine == Engine::TiDb {
+            let rows = self.rows(&format!("EXPLAIN {sql}")).await?;
+            let rows: Vec<Vec<String>> = rows.iter().map(|r| (0..r.len()).map(|i| text(r, i)).collect()).collect();
+            return Ok(explain::tidb_rows(&rows));
+        }
+        let rows = self.rows(&format!("EXPLAIN FORMAT=JSON {sql}")).await?;
+        explain::mysql_json(&rows.first().map(|r| text(r, 0)).unwrap_or_default())
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

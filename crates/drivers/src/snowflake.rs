@@ -16,6 +16,7 @@ use sqv_core::*;
 use tokio::sync::mpsc;
 
 use crate::common::{number, opt, text};
+use crate::explain;
 use crate::http::{self, Remote, RemoteSession, cancellable, map_err};
 
 const D: Dialect = Dialect::Snowflake;
@@ -453,8 +454,10 @@ impl Driver for SnowflakeDriver {
         Ok(Box::new(RemoteSession(self.clone())))
     }
 
-    async fn explain(&self, _sql: &str) -> Result<Plan> {
-        Err(DbError::Unsupported("explain is not implemented yet".into()))
+    async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
+        let set = self.rows(&format!("EXPLAIN USING JSON {sql}")).await?;
+        explain::snowflake_json(&set.rows.first().map(|r| text(r, 0)).unwrap_or_default())
     }
 
     async fn ddl(&self, object: &ObjectRef) -> Result<String> {

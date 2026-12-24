@@ -459,6 +459,7 @@ impl Driver for SqliteDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
         let set = self.fetch(&format!("EXPLAIN QUERY PLAN {sql}")).await?;
         Ok(plan_tree(&set.rows))
     }

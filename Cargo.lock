@@ -8038,6 +8038,7 @@ dependencies = [
  "futures-util",
  "keyring",
  "reqwest",
+ "roxmltree",
  "russh",
  "rustls",
  "serde",
