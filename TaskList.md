@@ -50,20 +50,20 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 29. [x] Light theme (sampled values in `docs/PRD.md` 7.2), Mica background material option and accent choice (Windows colour, presets, custom). **Depends on:** 28.
 30. [x] Home page (recent connections, database cards, recent items). **Depends on:** 28.
 31. [x] Connection manager UI: engine picker, profile editor per connection type (host, file, HTTP/cloud, ODBC), TLS and SSH fields, test, groups, colour tags, Workbench `connections.xml` import. **Depends on:** 21, 28.
-32. [ ] Object browser tree with filter, context menus, object info panel, lazy loading; hides features by Capabilities. **Depends on:** 28, 31. _Filter, context menus, info panel and capability hiding verified; lazy loading is per connection only (the whole catalog is read on connect)._
+32. [x] Object browser tree with filter, context menus, object info panel, lazy loading; hides features by Capabilities. **Depends on:** 28, 31.
 33. [x] Virtualised streaming results grid (copy, sort, filter, blob/text viewer). **Depends on:** 28, 8.
 34. [x] SQL editor: tabs, highlight, autocomplete, format, run modes, cancel, history, snippets, transactions toolbar, multiple result sets. **Depends on:** 32, 33.
 35. [x] Visual Explain view. **Depends on:** 22, 34.
-36. [ ] Editable data view: inline edit, batch apply/discard, paging, filter. **Depends on:** 33.
-37. [ ] Table designer with SQL preview and apply. **Depends on:** 9, 32.
-38. [ ] Database, view, routine, trigger, sequence and event editors. **Depends on:** 37.
-39. [ ] Import/export wizards UI and dump/restore UI. **Depends on:** 10, 32.
-40. [ ] ER diagram view: render, drag, zoom/pan/minimap, search/focus, notation toggle, save layout, export PNG/SVG. **Depends on:** 25, 26, 32.
-41. [ ] Join diagram / visual query builder view. **Depends on:** 27, 40.
-42. [ ] Data-structure views (table cards, schema size treemap). **Depends on:** 23, 40.
-43. [ ] Usage charts and dashboards (sizes, row counts, index usage, queries, live status, local history file). **Depends on:** 23, 28.
-44. [ ] Admin UI: users and privileges, variables, process list, logs viewer, server info, maintenance actions. **Depends on:** 24, 32.
-45. [ ] Should-haves: forward engineering and diagram/live sync, schema diff and DDL export, search data in all tables, local service start/stop, config file editor, update check. **Depends on:** 40, 37.
+36. [ ] Editable data view: inline edit, batch apply/discard, paging, filter. **Depends on:** 33. _Built and checked on SQLite and PostgreSQL (edit, delete, insert failure, apply, discard, filter, sort, paging). Open: the PRD 5.5 criterion asks for parameterised statements; edits use escaped literals because the Driver trait takes no parameters._
+37. [ ] Table designer with SQL preview and apply. **Depends on:** 9, 32. _Built; create and reopen checked on SQLite and PostgreSQL. Open: the PRD 5.4 criterion needs that on every engine that allows DDL; checks are for new tables only, no partitioning or tablespace options._
+38. [x] Database, view, routine, trigger, sequence and event editors. **Depends on:** 37.
+39. [x] Import/export wizards UI and dump/restore UI. **Depends on:** 10, 32.
+40. [x] ER diagram view: render, drag, zoom/pan/minimap, search/focus, notation toggle, save layout, export PNG/SVG. **Depends on:** 25, 26, 32.
+41. [x] Join diagram / visual query builder view. **Depends on:** 27, 40.
+42. [x] Data-structure views (table cards, schema size treemap). **Depends on:** 23, 40.
+43. [x] Usage charts and dashboards (sizes, row counts, index usage, queries, live status, local history file). **Depends on:** 23, 28.
+44. [ ] Admin UI: users and privileges, variables, process list, logs viewer, server info, maintenance actions. **Depends on:** 24, 32. _Built and checked on PostgreSQL (create user, grant, sign in as that user, revoke, drop). Open: the PRD 5.9 criterion needs that on every engine with users._
+45. [ ] Should-haves: forward engineering and diagram/live sync, schema diff and DDL export, search data in all tables, local service start/stop, config file editor, update check. **Depends on:** 40, 37. _Built: diagram sync, schema diff and DDL export, search in all tables, update check. Open: local service start/stop (cannot be checked without changing services) and the config file editor._
 
 ## Quality and release
 46. [ ] Run conformance and integration suites on every engine with a local or docker instance; fix defects. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 20.
