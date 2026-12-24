@@ -66,7 +66,7 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 45. [ ] Should-haves: forward engineering and diagram/live sync, schema diff and DDL export, search data in all tables, local service start/stop, config file editor, update check. **Depends on:** 40, 37. _Built: diagram sync, schema diff and DDL export, search in all tables, update check. Open: local service start/stop (cannot be checked without changing services) and the config file editor._
 
 ## Quality and release
-46. [ ] Run conformance and integration suites on every engine with a local or docker instance; fix defects. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 20.
+46. [ ] Run conformance and integration suites on every engine with a local or docker instance; fix defects. **Depends on:** 11, 12, 13, 14, 15, 16, 17, 20. _2026-12-24: pass on SQLite, DuckDB, libSQL, PostgreSQL, MySQL, MariaDB (Docker) and SQL Server (local, scratch database), including dump, restore and a million-row CSV round trip. Not run: ClickHouse (container would not become healthy), CockroachDB, TiDB, YugabyteDB, Percona, Oracle, ODBC._
 47. [ ] Label the Snowflake, Redshift, Azure SQL, Turso and D1 connections "untested" in the app and docs (no trial accounts, user 2026-12-23); run the opt-in cloud tests for Aurora/RDS only, with the user's test account, and fix defects. **Depends on:** 18, 19, 46.
 48. [ ] Performance pass: startup, memory, 1M-row stream, 200-table diagram; record in `docs/performance.md`. **Depends on:** 34, 40, 43.
 49. [ ] Feature walk-through against the PRD acceptance criteria, parity table and engine matrix; screenshots in `docs/`. **Depends on:** 45, 46.
