@@ -30,13 +30,24 @@ pub struct Settings {
     pub sidebar: bool,
     pub history: bool,
     pub mica: bool,
+    /// Folder of the Oracle Instant Client; empty: the app's folder, then PATH.
+    pub oracle_client: String,
     /// `#rrggbb`; `None` follows the Windows accent colour.
     pub accent: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: true, row_limit: 1000, inspector: true, sidebar: true, history: true, mica: true, accent: None }
+        Self {
+            dark: true,
+            row_limit: 1000,
+            inspector: true,
+            sidebar: true,
+            history: true,
+            mica: true,
+            oracle_client: String::new(),
+            accent: None,
+        }
     }
 }
 

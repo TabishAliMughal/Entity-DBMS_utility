@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, SshTunnel, Target, TlsMode};
+use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, HttpTarget, SshTunnel, Target, TlsMode};
 use sqv_drivers::{Secrets, store, trust_host_key};
 use sqv_drivers_extra::{DuckDbDriver, connect};
 
@@ -20,13 +20,46 @@ pub const COLORS: [(&str, u32); 5] =
     [("red", 0xe5484d), ("orange", 0xf76b15), ("yellow", 0xffc53d), ("green", 0x46a758), ("blue", 0x3e8ed0)];
 
 /// Engines with a driver; the server flavour is detected after connecting.
-const ENGINES: [(Engine, &str, u16); 5] = [
+const ENGINES: [(Engine, &str, u16); 11] = [
     (Engine::Sqlite, "SQLite", 0),
     (Engine::DuckDb, "DuckDB", 0),
     (Engine::PostgreSql, "PostgreSQL", 5432),
     (Engine::MySql, "MySQL / MariaDB", 3306),
     (Engine::SqlServer, "SQL Server", 1433),
+    (Engine::Oracle, "Oracle", 1521),
+    (Engine::ClickHouse, "ClickHouse", 8123),
+    (Engine::LibSql, "libSQL / Turso", 0),
+    (Engine::D1, "Cloudflare D1", 0),
+    (Engine::Snowflake, "Snowflake", 0),
+    (Engine::Odbc, "ODBC", 0),
 ];
+
+/// Which fields a connection to an engine needs.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    File,
+    Host,
+    Http,
+    Odbc,
+}
+
+fn kind(engine: Engine) -> Kind {
+    match engine {
+        Engine::LibSql | Engine::D1 | Engine::Snowflake => Kind::Http,
+        Engine::Odbc => Kind::Odbc,
+        e if e.capabilities().file_based => Kind::File,
+        _ => Kind::Host,
+    }
+}
+
+/// Shown for engines that were not run against the real service.
+pub fn untested_note(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::LibSql => Some("Tested against a libSQL server. Turso cloud is untested."),
+        e if e.is_untested() => Some("Untested: this has not been run against the real service."),
+        _ => None,
+    }
+}
 
 const TLS: [(TlsMode, &str); 5] = [
     (TlsMode::Disable, "Disable"),
@@ -74,6 +107,11 @@ pub struct ConnectionForm {
     ssh_user: Entity<InputState>,
     ssh_key: Entity<InputState>,
     ssh_secret: Entity<InputState>,
+    url: Entity<InputState>,
+    account: Entity<InputState>,
+    warehouse: Entity<InputState>,
+    role: Entity<InputState>,
+    odbc: Entity<InputState>,
     busy: bool,
     message: Option<(bool, String)>,
     unknown_host: Option<(String, u16, String)>,
@@ -103,17 +141,29 @@ impl ConnectionForm {
             Some(Target::File { path }) => path.display().to_string(),
             _ => String::new(),
         };
+        let http = match profile.as_ref().map(|p| &p.target) {
+            Some(Target::Http(h)) => h.clone(),
+            _ => HttpTarget::default(),
+        };
+        let odbc = match profile.as_ref().map(|p| &p.target) {
+            Some(Target::Odbc { connection_string }) => connection_string.clone(),
+            _ => String::new(),
+        };
         let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let ssh = host.ssh.clone();
         Self {
             id: profile.as_ref().map_or_else(new_id, |p| p.id.clone()),
             saved: profile.is_some(),
-            engine: profile.as_ref().map_or(Engine::Sqlite, |p| match p.engine.dialect() {
-                sqv_core::Dialect::Sqlite => Engine::Sqlite,
-                sqv_core::Dialect::DuckDb => Engine::DuckDb,
-                sqv_core::Dialect::MySql => Engine::MySql,
-                sqv_core::Dialect::MsSql => Engine::SqlServer,
-                _ => Engine::PostgreSql,
+            // A flavour is shown as its family.
+            engine: profile.as_ref().map_or(Engine::Sqlite, |p| {
+                if ENGINES.iter().any(|(e, _, _)| *e == p.engine) {
+                    return p.engine;
+                }
+                match p.engine.dialect() {
+                    sqv_core::Dialect::MySql => Engine::MySql,
+                    sqv_core::Dialect::MsSql => Engine::SqlServer,
+                    _ => Engine::PostgreSql,
+                }
             }),
             tls: host.tls,
             ssh: ssh.is_some(),
@@ -123,12 +173,20 @@ impl ConnectionForm {
             file: input(file, "Path of the database file", false),
             host: input(host.host.clone(), "Host or IP address", false),
             port: input(host.port.to_string(), "Port", false),
-            user: input(host.user.clone(), "User", false),
+            user: input(http.user.clone().unwrap_or_else(|| host.user.clone()), "User", false),
             password: input(secrets.password.unwrap_or_default(), "Password", true),
-            database: input(host.database.clone().unwrap_or_default(), "Database (optional)", false),
+            database: input(
+                http.database.clone().or_else(|| host.database.clone()).unwrap_or_default(),
+                "Database",
+                false,
+            ),
             ca_file: input(path(&host.ca_file), "CA certificate file (optional)", false),
             cert_file: input(path(&host.client_cert_file), "Client certificate (optional)", false),
-            key_file: input(path(&host.client_key_file), "Client key (optional)", false),
+            key_file: input(
+                path(&http.key_file.clone().or_else(|| host.client_key_file.clone())),
+                "Key file (optional)",
+                false,
+            ),
             group: input(
                 profile.as_ref().and_then(|p| p.group.clone()).unwrap_or_default(),
                 "Folder in the sidebar (optional)",
@@ -144,6 +202,11 @@ impl ConnectionForm {
                 false,
             ),
             ssh_secret: input(secrets.ssh.unwrap_or_default(), "Password or key passphrase", true),
+            url: input(http.url.clone(), "URL", false),
+            account: input(http.account.clone().unwrap_or_default(), "Account", false),
+            warehouse: input(http.warehouse.clone().unwrap_or_default(), "Warehouse (optional)", false),
+            role: input(http.role.clone().unwrap_or_default(), "Role (optional)", false),
+            odbc: input(odbc, "DSN=name;UID=user  or  Driver={...};Server=...;UID=user", false),
             original: profile,
             busy: false,
             message: None,
@@ -169,14 +232,37 @@ impl ConnectionForm {
             Some(Target::Host(h)) => h.clone(),
             _ => HostTarget::default(),
         };
-        let target = if self.engine.capabilities().file_based {
+        let engine_kind = kind(self.engine);
+        let target = if engine_kind == Kind::File {
             let path = text(&self.file).trim_matches('"').to_owned();
             if path.is_empty() {
                 return Err("Choose a database file".into());
             }
             Target::File { path: path.into() }
+        } else if engine_kind == Kind::Odbc {
+            let connection_string = text(&self.odbc);
+            if connection_string.is_empty() {
+                return Err("Enter a DSN or a connection string".into());
+            }
+            Target::Odbc { connection_string }
+        } else if engine_kind == Kind::Http {
+            let required = |input, what: &str| optional(input).ok_or_else(|| format!("Enter the {what}"));
+            match self.engine {
+                Engine::LibSql => drop(required(&self.url, "URL")?),
+                Engine::D1 => drop((required(&self.account, "account id")?, required(&self.database, "database id")?)),
+                _ => drop(required(&self.account, "account")?),
+            }
+            Target::Http(HttpTarget {
+                url: text(&self.url),
+                account: optional(&self.account),
+                user: optional(&self.user),
+                database: optional(&self.database),
+                warehouse: optional(&self.warehouse),
+                role: optional(&self.role),
+                key_file: optional(&self.key_file).map(Into::into),
+            })
         } else {
-            let ssh = if self.ssh {
+            let ssh = if self.ssh && self.engine != Engine::Oracle {
                 Some(SshTunnel {
                     host: text(&self.ssh_host),
                     port: number(&self.ssh_port, "SSH port")?,
@@ -186,6 +272,9 @@ impl ConnectionForm {
             } else {
                 None
             };
+            if self.engine == Engine::Oracle && text(&self.database).is_empty() {
+                return Err("Enter the service name".into());
+            }
             if text(&self.host).is_empty() {
                 return Err("Enter a host".into());
             }
@@ -205,7 +294,7 @@ impl ConnectionForm {
         let name = optional(&self.name).unwrap_or_else(|| match &target {
             Target::File { path } => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             Target::Host(h) => h.host.clone(),
-            _ => "Connection".into(),
+            _ => self.engine.name().to_owned(),
         });
         let profile = ConnectionProfile {
             id: self.id.clone(),
@@ -224,10 +313,9 @@ impl ConnectionForm {
         profile.validate().map_err(|e| e.to_string())?;
         // An empty password is a valid one, and storing nothing means the same.
         let secret = |i: &Entity<InputState>| Some(i.read(cx).value().to_string()).filter(|s| !s.is_empty());
-        let host = !self.engine.capabilities().file_based;
         let secrets = Secrets {
-            password: secret(&self.password).filter(|_| host),
-            ssh: secret(&self.ssh_secret).filter(|_| host && self.ssh),
+            password: secret(&self.password).filter(|_| engine_kind != Kind::File),
+            ssh: secret(&self.ssh_secret).filter(|_| engine_kind == Kind::Host && self.ssh),
         };
         Ok((profile, secrets))
     }
@@ -342,8 +430,8 @@ fn card(cx: &App) -> Div {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let file_based = self.engine.capabilities().file_based;
-        let engines = h_flex().gap_1().children(ENGINES.map(|(engine, label, port)| {
+        let engine_kind = kind(self.engine);
+        let engines = h_flex().flex_wrap().gap_1().children(ENGINES.map(|(engine, label, port)| {
             Button::new(label).label(label).outline().small().selected(self.engine == engine).on_click(cx.listener(
                 move |this, _, window, cx| {
                     // Follows the engine unless the user typed another port.
@@ -390,7 +478,35 @@ impl Render for ConnectionForm {
                 cx,
             ));
 
-        let target = if file_based {
+        let target = if engine_kind == Kind::Odbc {
+            card(cx).child(field("Connection", Input::new(&self.odbc).small(), cx)).child(field(
+                "Password",
+                Input::new(&self.password).small().mask_toggle(),
+                cx,
+            ))
+        } else if engine_kind == Kind::Http {
+            let secret = field(
+                if self.engine == Engine::Snowflake { "Token" } else { "API token" },
+                Input::new(&self.password).small().mask_toggle(),
+                cx,
+            );
+            match self.engine {
+                Engine::LibSql => card(cx).child(field("URL", Input::new(&self.url).small(), cx)).child(secret),
+                Engine::D1 => card(cx)
+                    .child(field("Account id", Input::new(&self.account).small(), cx))
+                    .child(field("Database id", Input::new(&self.database).small(), cx))
+                    .child(secret),
+                _ => card(cx)
+                    .child(field("Account", Input::new(&self.account).small(), cx))
+                    .child(field("User", Input::new(&self.user).small(), cx))
+                    .child(secret)
+                    .child(field("Key file", Input::new(&self.key_file).small(), cx))
+                    .child(field("Database", Input::new(&self.database).small(), cx))
+                    .child(field("Warehouse", Input::new(&self.warehouse).small(), cx))
+                    .child(field("Role", Input::new(&self.role).small(), cx))
+                    .child(field("URL", Input::new(&self.url).small(), cx)),
+            }
+        } else if engine_kind == Kind::File {
             card(cx).child(field(
                 "Database file",
                 h_flex()
@@ -426,22 +542,28 @@ impl Render for ConnectionForm {
                 .child(field("Port", Input::new(&self.port).small(), cx))
                 .child(field("User", Input::new(&self.user).small(), cx))
                 .child(field("Password", Input::new(&self.password).small().mask_toggle(), cx))
-                .child(field("Database", Input::new(&self.database).small(), cx))
-                .child(field("TLS", tls, cx))
-                .child(field("CA file", Input::new(&self.ca_file).small(), cx))
-                .child(field("Client cert", Input::new(&self.cert_file).small(), cx))
-                .child(field("Client key", Input::new(&self.key_file).small(), cx))
                 .child(field(
-                    "",
-                    Checkbox::new("ssh").label("Connect through an SSH tunnel").checked(self.ssh).on_click(
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.ssh = *checked;
-                            cx.notify();
-                        }),
-                    ),
+                    if self.engine == Engine::Oracle { "Service name" } else { "Database" },
+                    Input::new(&self.database).small(),
                     cx,
                 ))
-                .when(self.ssh, |card| {
+                .child(field("TLS", tls, cx))
+                .when(self.engine != Engine::Oracle, |card| {
+                    card.child(field("CA file", Input::new(&self.ca_file).small(), cx))
+                        .child(field("Client cert", Input::new(&self.cert_file).small(), cx))
+                        .child(field("Client key", Input::new(&self.key_file).small(), cx))
+                        .child(field(
+                            "",
+                            Checkbox::new("ssh").label("Connect through an SSH tunnel").checked(self.ssh).on_click(
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.ssh = *checked;
+                                    cx.notify();
+                                }),
+                            ),
+                            cx,
+                        ))
+                })
+                .when(self.ssh && self.engine != Engine::Oracle, |card| {
                     card.child(field("SSH host", Input::new(&self.ssh_host).small(), cx))
                         .child(field("SSH port", Input::new(&self.ssh_port).small(), cx))
                         .child(field("SSH user", Input::new(&self.ssh_user).small(), cx))
@@ -525,6 +647,10 @@ impl Render for ConnectionForm {
                     "New connection"
                 }))
                 .child(general)
+                .children(
+                    untested_note(self.engine)
+                        .map(|note| div().text_sm().text_color(cx.theme().muted_foreground).child(note)),
+                )
                 .child(target)
                 .child(actions)
                 .children(message)

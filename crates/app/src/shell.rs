@@ -25,7 +25,7 @@ use sqv_core::{
 };
 use sqv_drivers::store::{self, Store};
 use sqv_drivers::{Connection, Secrets};
-use sqv_drivers_extra::connect;
+use sqv_drivers_extra::{connect, set_oracle_client_dir};
 
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
 use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
@@ -141,6 +141,7 @@ pub struct Shell {
     /// The tab last scrolled into view.
     revealed: usize,
     accent: Entity<InputState>,
+    oracle_client: Entity<InputState>,
     saved: Session,
     queries: usize,
     message: String,
@@ -161,7 +162,18 @@ impl Shell {
             let value = settings.accent.clone().unwrap_or_default();
             InputState::new(window, cx).placeholder("#rrggbb").default_value(value)
         });
+        set_oracle_client_dir(Some(settings.oracle_client.clone().into()));
+        let oracle_client = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Folder with oci.dll").default_value(settings.oracle_client.clone())
+        });
         let events = vec![
+            cx.subscribe_in(&oracle_client, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let folder = input.read(cx).value().trim().trim_matches('"').to_owned();
+                    set_oracle_client_dir(Some(folder.clone().into()));
+                    this.change_settings(cx, |s| s.oracle_client = folder);
+                }
+            }),
             cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.rebuild_tree(cx);
@@ -182,6 +194,7 @@ impl Shell {
             tab_scroll: ScrollHandle::new(),
             revealed: 0,
             accent,
+            oracle_client,
             saved: data::load("session.toml"),
             settings,
             store,
@@ -685,6 +698,11 @@ impl Shell {
 
     fn show_object(&mut self, connection: String, object: ObjectRef, cx: &mut Context<Self>) {
         let Some(live) = self.live.get(&connection).and_then(|l| l.connection.clone()) else { return };
+        if !live.driver.capabilities().has_ddl {
+            self.inspected = Some(Inspected { connection, object, ddl: None });
+            cx.notify();
+            return;
+        }
         let target = object.clone();
         let task = rt().spawn(async move { live.driver.ddl(&target).await });
         let (id, name) = (connection.clone(), object.name.clone());
@@ -822,6 +840,9 @@ impl Shell {
                 let name = dialect.qualify(object.schema.as_deref(), &object.name);
                 let sql = match dialect {
                     Dialect::MsSql => format!("SELECT TOP 1000 * FROM {name};"),
+                    Dialect::Oracle => format!("SELECT * FROM {name} FETCH FIRST 1000 ROWS ONLY;"),
+                    // An unknown database behind ODBC: the grid's row limit applies.
+                    Dialect::Ansi => format!("SELECT * FROM {name};"),
                     _ => format!("SELECT * FROM {name} LIMIT 1000;"),
                 };
                 self.new_query(Some(id), sql, window, cx);
@@ -1140,6 +1161,14 @@ impl Shell {
         let connected: Vec<String> =
             self.live.iter().filter(|(_, l)| l.connection.is_some()).map(|(id, _)| id.clone()).collect();
 
+        // Connections whose engine can give an object's CREATE script.
+        let scriptable: Vec<String> = self
+            .live
+            .iter()
+            .filter(|(_, l)| l.connection.as_ref().is_some_and(|c| c.driver.capabilities().has_ddl))
+            .map(|(id, _)| id.clone())
+            .collect();
+
         let rows = {
             let (nodes, shell, connected) = (nodes.clone(), shell.clone(), connected.clone());
             move |ix: usize, entry: &tree::TreeEntry, _: bool, _: &mut Window, cx: &mut App| {
@@ -1229,7 +1258,9 @@ impl Shell {
                     if is_relation(object.kind) {
                         entries.push(("Select top 1000", Act::SelectTop(id.clone(), object.clone())));
                     }
-                    entries.push(("Script as CREATE", Act::Ddl(id, object.clone())));
+                    if scriptable.contains(&id) {
+                        entries.push(("Script as CREATE", Act::Ddl(id, object.clone())));
+                    }
                 }
                 _ => {}
             }
@@ -1356,7 +1387,9 @@ impl Shell {
             let place = match &profile.target {
                 Target::File { path } => path.display().to_string(),
                 Target::Host(h) => format!("{}:{}", h.host, h.port),
-                Target::Http(h) => h.url.clone(),
+                Target::Http(h) => {
+                    Some(h.url.clone()).filter(|u| !u.is_empty()).or_else(|| h.account.clone()).unwrap_or_default()
+                }
                 Target::Odbc { .. } => "ODBC".into(),
             };
             let state = match self.live.get(&id) {
@@ -1373,7 +1406,11 @@ impl Shell {
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(profile.name.clone()))
                         .children(color_of(profile.color.as_deref()).map(|c| div().size_2().rounded_full().bg(rgb(c)))),
                 )
-                .child(div().flex_none().text_xs().text_color(muted).child(profile.engine.name()))
+                .child(div().flex_none().text_xs().text_color(muted).child(format!(
+                    "{}{}",
+                    profile.engine.name(),
+                    if profile.engine.is_untested() { " (untested)" } else { "" }
+                )))
                 .child(div().flex_none().text_xs().text_color(muted).truncate().child(place))
                 .child(div().flex_none().text_xs().child(state))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1587,6 +1624,12 @@ impl Shell {
                     ))
                     .child(row("Accent colour", "Selection, icons and primary buttons.", accent, cx))
                     .child(row("Row limit", "Rows a result keeps in the grid.", limits, cx))
+                    .child(row(
+                        "Oracle client folder",
+                        "Instant Client; empty uses the app folder, then PATH. Restart after a successful load.",
+                        div().w(px(260.)).child(Input::new(&self.oracle_client).small()).into_any_element(),
+                        cx,
+                    ))
                     .child(row("Query history", "Keeps the text of statements that ran.", history, cx))
                     .child(
                         div()
@@ -1700,7 +1743,14 @@ impl Shell {
             .border_color(cx.theme().status_bar_border)
             .child(connection.unwrap_or_else(|| "No connection".into()))
             .children(transaction.then(|| div().text_color(cx.theme().primary).child("Transaction open")))
-            .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().danger).child(self.message.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().danger)
+                    .child(self.message.replace(['\r', '\n'], " ")),
+            )
             .child(status)
     }
 }

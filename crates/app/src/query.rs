@@ -302,6 +302,8 @@ impl QueryTab {
                         match word.as_str() {
                             // In T-SQL `BEGIN` alone only opens a block.
                             "BEGIN" if dialect == Dialect::MsSql && !upper.contains("TRAN") => {}
+                            // A PL/SQL block.
+                            "BEGIN" if dialect == Dialect::Oracle && upper.trim_end_matches(';').trim() != "BEGIN" => {}
                             "BEGIN" | "START" => outcome.in_transaction = true,
                             "COMMIT" | "END" => outcome.in_transaction = false,
                             "ROLLBACK" if !upper.contains(" TO ") => {
