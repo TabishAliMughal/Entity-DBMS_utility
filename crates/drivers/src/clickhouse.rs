@@ -349,8 +349,11 @@ impl Driver for ClickHouseDriver {
                 schema.views.push(View { name, columns: own, definition: text(t, 5), materialized });
                 continue;
             }
+            // Some versions report the key in parentheses, as it was written.
+            let key = text(t, 6);
+            let key = key.strip_prefix('(').and_then(|k| k.strip_suffix(')')).unwrap_or(&key);
             let primary_key =
-                text(t, 6).split(", ").filter(|part| own.iter().any(|c| c.name == *part)).map(str::to_owned).collect();
+                key.split(", ").filter(|part| own.iter().any(|c| c.name == *part)).map(str::to_owned).collect();
             let skipping = indexes
                 .iter()
                 .filter(|i| text(i, 0) == name)
