@@ -1,6 +1,6 @@
 //! The window: tab strip, navigation bar, sidebar, inspector, status bar and command palette.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,15 +18,24 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::{Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, Scope, Table, Target};
+use sqv_core::transfer::{InsertTarget, TextOptions, export};
+use sqv_core::{
+    Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, QueryOpts, SchemaChange, Scope, Table, TableAction,
+    Target, ddl,
+};
 use sqv_drivers::store::{self, Store};
-use sqv_drivers::{Connection, Secrets, connect};
+use sqv_drivers::{Connection, Secrets};
+use sqv_drivers_extra::connect;
 
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
-use crate::data::{self, History, SavedTab, Session, Settings};
+use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
+use crate::grid::CopyCell;
 use crate::objects::{self, Node};
-use crate::query::{QueryEvent, QueryTab, RunScript, RunStatement, Stop};
-use crate::{icon, rt, theme};
+use crate::query::{
+    FormatSql, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, ToggleComment, format_of,
+    home,
+};
+use crate::{icon, rt, theme, workbench};
 
 actions!(shell, [Palette, NewQuery, CloseTab, NextTab, ToggleSidebar, ToggleInspector, OpenSettings, ClosePalette]);
 
@@ -44,6 +53,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f5", RunScript, Some("Query")),
         KeyBinding::new("escape", Stop, Some("Query")),
         KeyBinding::new("ctrl-enter", RunStatement, Some("Query")),
+        KeyBinding::new("ctrl-shift-f", FormatSql, Some("Query")),
+        KeyBinding::new("ctrl-/", ToggleComment, Some("Query")),
+        KeyBinding::new("ctrl-o", OpenScript, Some("Query")),
+        KeyBinding::new("ctrl-s", SaveScript, Some("Query")),
+        KeyBinding::new("ctrl-c", CopyCell, Some("DataTable")),
     ]);
 }
 
@@ -63,7 +77,7 @@ struct TabState {
 #[derive(Default)]
 struct Live {
     connection: Option<Arc<Connection>>,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     version: String,
     busy: bool,
     error: Option<String>,
@@ -90,6 +104,11 @@ enum Act {
     Ddl(String, ObjectRef),
     Script(String, String),
     Inspect(String, ObjectRef),
+    SaveSnippet,
+    Snippet(String),
+    DeleteSnippet(String),
+    ImportWorkbench,
+    Export(String, ObjectRef),
 }
 
 /// The open command palette and its commands.
@@ -102,6 +121,8 @@ pub struct Shell {
     tabs: Vec<TabState>,
     active: usize,
     tree: Entity<tree::TreeState>,
+    /// Table rows that have been expanded; only their columns are built.
+    opened: HashSet<String>,
     items: Vec<tree::TreeItem>,
     nodes: Rc<HashMap<String, Node>>,
     details: Rc<HashMap<String, String>>,
@@ -112,6 +133,14 @@ pub struct Shell {
     trail_at: usize,
     palette: Option<OpenPalette>,
     history: History,
+    snippets: Snippets,
+    recent: Recent,
+    /// Whether the window has the Mica material now.
+    mica: Option<bool>,
+    tab_scroll: ScrollHandle,
+    /// The tab last scrolled into view.
+    revealed: usize,
+    accent: Entity<InputState>,
     saved: Session,
     queries: usize,
     message: String,
@@ -122,19 +151,37 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings: Settings = data::load("settings.toml");
-        theme::apply(settings.dark, cx);
+        apply_theme(&settings, cx);
         let (store, message) = match Store::load(&data::connections_file()) {
             Ok(store) => (store, String::new()),
             Err(e) => (Store::default(), e.to_string()),
         };
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects"));
-        let events = vec![cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.rebuild_tree(cx);
-            }
-        })];
+        let accent = cx.new(|cx| {
+            let value = settings.accent.clone().unwrap_or_default();
+            InputState::new(window, cx).placeholder("#rrggbb").default_value(value)
+        });
+        let events = vec![
+            cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rebuild_tree(cx);
+                }
+            }),
+            cx.subscribe_in(&accent, window, |this, accent, event: &InputEvent, _, cx| {
+                let text = accent.read(cx).value();
+                if matches!(event, InputEvent::Change) && theme::parse_accent(&text).is_some() {
+                    this.change_settings(cx, |s| s.accent = Some(text.to_string()));
+                }
+            }),
+        ];
         let mut shell = Self {
             history: data::load("history.toml"),
+            snippets: data::load("snippets.toml"),
+            recent: data::load("recent.toml"),
+            mica: None,
+            tab_scroll: ScrollHandle::new(),
+            revealed: 0,
+            accent,
             saved: data::load("session.toml"),
             settings,
             store,
@@ -142,6 +189,7 @@ impl Shell {
             tabs: vec![TabState { title: "Home".into(), kind: TabKind::Home, _events: Vec::new() }],
             active: 0,
             tree: cx.new(|cx| tree::TreeState::new(cx)),
+            opened: HashSet::new(),
             items: Vec::new(),
             nodes: Rc::default(),
             details: Rc::default(),
@@ -155,6 +203,15 @@ impl Shell {
             focus: cx.focus_handle(),
             _events: events,
         };
+        let expanded = cx.subscribe(&shell.tree, |this, _, event: &tree::TreeEvent, cx| {
+            if let tree::TreeEvent::Expanded(id) = event
+                && matches!(this.nodes.get(id.as_str()), Some(Node::Object { object, .. }) if object.kind == ObjectKind::Table)
+                && this.opened.insert(id.to_string())
+            {
+                this.rebuild_tree(cx);
+            }
+        });
+        shell._events.push(expanded);
         shell.restore(window, cx);
         shell.rebuild_tree(cx);
         let this = cx.entity();
@@ -246,7 +303,14 @@ impl Shell {
         let query = cx.new(|cx| QueryTab::new(connection, sql, window, cx));
         let events = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
-            cx.subscribe(&query, |this, _, event: &QueryEvent, cx| match event {
+            cx.subscribe(&query, |this, query, event: &QueryEvent, cx| match event {
+                QueryEvent::Named(name) => {
+                    let tab = this.tabs.iter_mut().find(|t| matches!(&t.kind, TabKind::Query(q) if *q == query));
+                    if let Some(tab) = tab {
+                        tab.title = name.clone();
+                        cx.notify();
+                    }
+                }
                 QueryEvent::Ran(statements) => {
                     if this.settings.history {
                         statements.iter().for_each(|s| this.history.add(s));
@@ -281,8 +345,15 @@ impl Shell {
             Some((connection, profile.engine.dialect(), profile.read_only))
         });
         let limit = self.settings.row_limit;
+        let catalog = query
+            .read(cx)
+            .connection_id
+            .as_ref()
+            .and_then(|id| Some(self.live.get(id)?.catalog.clone()))
+            .unwrap_or_default();
         query.update(cx, |query, cx| {
             query.connect(bound, limit);
+            query.complete_with(catalog, cx);
             cx.notify();
         });
     }
@@ -326,6 +397,10 @@ impl Shell {
                     }
                 }
                 FormEvent::Delete(id) => this.delete_profile(id, window, cx),
+                FormEvent::Duplicate(profile, secrets) => {
+                    this.save_profile(profile, secrets, cx);
+                    this.open_form(Some(profile.id.clone()), window, cx);
+                }
             }),
         ];
         self.tabs.push(TabState { title, kind: TabKind::Connection(form), _events: events });
@@ -448,7 +523,9 @@ impl Shell {
                     Ok(Ok((connection, info, catalog))) => {
                         live.connection = Some(Arc::new(connection));
                         live.version = info.version;
-                        live.catalog = catalog;
+                        live.catalog = Arc::new(catalog);
+                        remember(&mut this.recent.connections, id.clone());
+                        data::save("recent.toml", &this.recent);
                     }
                     Ok(Err(e)) => live.error = Some(e.to_string()),
                     Err(e) => live.error = Some(e.to_string()),
@@ -483,10 +560,11 @@ impl Shell {
             let done = task.await;
             this.update(cx, |this, cx| {
                 match (done, this.live.get_mut(&id)) {
-                    (Ok(Ok(catalog)), Some(live)) => live.catalog = catalog,
+                    (Ok(Ok(catalog)), Some(live)) => live.catalog = Arc::new(catalog),
                     (Ok(Err(e)), _) => this.message = e.to_string(),
                     _ => {}
                 }
+                this.bind_all(cx);
                 this.rebuild_tree(cx);
             })
         })
@@ -509,11 +587,14 @@ impl Shell {
         let mut nodes = HashMap::new();
         let mut details = HashMap::new();
         let mut roots = Vec::new();
-        for profile in &self.store.connections {
+        // Folders after the connections without one, each in name order of the folders.
+        let mut ordered: Vec<&ConnectionProfile> = self.store.connections.iter().collect();
+        ordered.sort_by_key(|p| p.group.clone());
+        for profile in ordered {
             let live = self.live.get(&profile.id);
             let children = live
                 .filter(|l| l.connection.is_some())
-                .map(|l| objects::build(&profile.id, &l.catalog, &filter, &mut nodes))
+                .map(|l| objects::build(&profile.id, &l.catalog, &filter, &self.opened, &mut nodes))
                 .unwrap_or_default();
             nodes.insert(profile.id.clone(), Node::Connection(profile.id.clone()));
             let state = match live {
@@ -530,7 +611,7 @@ impl Shell {
                 // Marks that the connection had its objects the last time.
                 item = item.expanded(newly || before.get(profile.id.as_str()).copied().unwrap_or(true));
             }
-            roots.push((item, children, profile.id.clone()));
+            roots.push((item, children, profile.group.clone()));
         }
 
         fn convert(
@@ -547,12 +628,27 @@ impl Shell {
                 .expanded(expanded)
                 .children(item.children.into_iter().map(|c| convert(c, before, filtering, details)))
         }
-        self.items = roots
-            .into_iter()
-            .map(|(item, children, _)| {
-                item.children(children.into_iter().map(|c| convert(c, &before, !filter.is_empty(), &mut details)))
-            })
-            .collect();
+        let mut items: Vec<tree::TreeItem> = Vec::new();
+        let mut folders: Vec<(String, Vec<tree::TreeItem>)> = Vec::new();
+        for (item, children, group) in roots {
+            let item =
+                item.children(children.into_iter().map(|c| convert(c, &before, !filter.is_empty(), &mut details)));
+            match group {
+                None => items.push(item),
+                Some(group) => match folders.last_mut().filter(|(name, _)| *name == group) {
+                    Some((_, list)) => list.push(item),
+                    None => folders.push((group, vec![item])),
+                },
+            }
+        }
+        for (name, list) in folders {
+            let id = format!("group:{name}");
+            nodes.insert(id.clone(), Node::Group);
+            details.insert(id.clone(), list.len().to_string());
+            let expanded = before.get(id.as_str()).copied().unwrap_or(true);
+            items.push(tree::TreeItem::new(id, name).folder(true).expanded(expanded).children(list));
+        }
+        self.items = items;
         self.nodes = Rc::new(nodes);
         self.details = Rc::new(details);
         let items = self.items.clone();
@@ -613,6 +709,95 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_table(&mut self, table: RecentTable, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = if table.view { ObjectKind::View } else { ObjectKind::Table };
+        let object = ObjectRef { schema: table.schema, name: table.name, kind };
+        self.connect(table.connection.clone(), cx);
+        self.run_act(Act::SelectTop(table.connection, object), window, cx);
+    }
+
+    /// Adds or updates the connections of MySQL Workbench. Passwords are entered here afterwards.
+    fn import_workbench(&mut self, cx: &mut Context<Self>) {
+        let file = workbench::file();
+        let found = std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|xml| workbench::parse(&xml));
+        self.message = match found {
+            Err(e) => format!("Cannot import {}: {e}", file.display()),
+            Ok(found) => {
+                let count = found.len();
+                for profile in found {
+                    match self.store.connections.iter_mut().find(|p| p.id == profile.id) {
+                        Some(existing) => *existing = profile,
+                        None => self.store.connections.push(profile),
+                    }
+                }
+                self.message.clear();
+                self.write_store();
+                self.rebuild_tree(cx);
+                if self.message.is_empty() {
+                    format!("Imported {count} connections from MySQL Workbench; enter their passwords to connect.")
+                } else {
+                    self.message.clone()
+                }
+            }
+        };
+        cx.notify();
+    }
+
+    /// Streams a whole table or view into a file; the file name chooses the format.
+    fn export_table(&mut self, id: String, object: ObjectRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.live.get(&id).and_then(|l| l.connection.clone()) else { return };
+        let Some(dialect) = self.profile(&id).map(|p| p.engine.dialect()) else { return };
+        let chosen = cx.prompt_for_new_path(&home(), Some(&format!("{}.csv", object.name)));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else { return };
+            let file = path.clone();
+            let task = rt().spawn(async move {
+                let sql = format!("SELECT * FROM {}", dialect.qualify(object.schema.as_deref(), &object.name));
+                let result = live.driver.query(&sql, QueryOpts::default()).await?;
+                let target = InsertTarget { dialect, schema: object.schema.clone(), table: object.name.clone() };
+                export(result, format_of(&file), &file, &TextOptions::default(), Some(&target), |_| {}).await
+            });
+            let message = match task.await {
+                Ok(Ok(rows)) => format!("Exported {rows} rows to {}", path.display()),
+                Ok(Err(e)) => format!("Export failed: {e}"),
+                Err(e) => format!("Export failed: {e}"),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.message = message;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes the statement for a change to a table; the user reads it and runs it.
+    fn script_change(
+        &mut self,
+        id: String,
+        object: ObjectRef,
+        rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialect) = self.profile(&id).map(|p| p.engine.dialect()) else { return };
+        let name = dialect.qualify(object.schema.as_deref(), &object.name);
+        let sql = if rename {
+            let Some(table) = self.table_of(&id, &object).cloned() else { return };
+            let new = format!("{}_renamed", table.name);
+            let change =
+                SchemaChange::AlterTable { table: Box::new(table), actions: vec![TableAction::RenameTable(new)] };
+            match ddl::render(dialect, &change) {
+                Ok(statements) => statements.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"),
+                Err(e) => format!("-- {e}"),
+            }
+        } else if matches!(dialect, Dialect::Sqlite) {
+            format!("DELETE FROM {name};")
+        } else {
+            format!("TRUNCATE TABLE {name};")
+        };
+        self.new_query(Some(id), sql, window, cx);
+    }
+
     fn run_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = |this: &Self, id: &str| this.profile(id).map_or(Dialect::Ansi, |p| p.engine.dialect());
         match act {
@@ -625,6 +810,14 @@ impl Shell {
             Act::Refresh(id) => self.load_catalog(id, cx),
             Act::Edit(id) => self.open_form(Some(id), window, cx),
             Act::SelectTop(id, object) => {
+                let table = RecentTable {
+                    connection: id.clone(),
+                    schema: object.schema.clone(),
+                    name: object.name.clone(),
+                    view: object.kind == ObjectKind::View,
+                };
+                remember(&mut self.recent.tables, table);
+                data::save("recent.toml", &self.recent);
                 let dialect = dialect(self, &id);
                 let name = dialect.qualify(object.schema.as_deref(), &object.name);
                 let sql = match dialect {
@@ -633,7 +826,7 @@ impl Shell {
                 };
                 self.new_query(Some(id), sql, window, cx);
                 if let TabKind::Query(query) = &self.tabs[self.active].kind {
-                    query.clone().update(cx, |query, cx| query.run(true, cx));
+                    query.clone().update(cx, |query, cx| query.run_when_connected(cx));
                 }
             }
             Act::Ddl(id, object) => {
@@ -652,16 +845,39 @@ impl Shell {
             // Destructive statements are only written; the user runs them.
             Act::Script(id, sql) => self.new_query(Some(id), sql, window, cx),
             Act::Inspect(id, object) => self.inspect(id, object, cx),
+            Act::SaveSnippet => {
+                if let TabKind::Query(query) = &self.tabs[self.active].kind
+                    && let Some(sql) = query.read(cx).snippet(cx)
+                {
+                    self.snippets.add(&sql);
+                    data::save("snippets.toml", &self.snippets);
+                }
+            }
+            Act::Snippet(sql) => {
+                if !matches!(self.tabs[self.active].kind, TabKind::Query(_)) {
+                    self.new_query(None, String::new(), window, cx);
+                }
+                if let TabKind::Query(query) = &self.tabs[self.active].kind {
+                    query.clone().update(cx, |query, cx| query.insert(sql, window, cx));
+                }
+            }
+            Act::DeleteSnippet(name) => {
+                self.snippets.entries.retain(|s| s.name != name);
+                data::save("snippets.toml", &self.snippets);
+            }
+            Act::ImportWorkbench => self.import_workbench(cx),
+            Act::Export(id, object) => self.export_table(id, object, window, cx),
         }
         cx.notify();
     }
 
     fn change_settings(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
-        let dark = self.settings.dark;
+        let look = |s: &Settings| (s.dark, s.mica, s.accent.clone());
+        let before = look(&self.settings);
         change(&mut self.settings);
         data::save("settings.toml", &self.settings);
-        if dark != self.settings.dark {
-            theme::apply(self.settings.dark, cx);
+        if before != look(&self.settings) {
+            apply_theme(&self.settings, cx);
         }
         self.bind_all(cx);
         cx.notify();
@@ -675,6 +891,7 @@ impl Shell {
             ("New connection".into(), Act::NewConnection),
             ("Settings".into(), Act::Settings),
             ("Switch light / dark theme".into(), Act::ToggleTheme),
+            ("Import MySQL Workbench connections".into(), Act::ImportWorkbench),
         ];
         for profile in &self.store.connections {
             let (id, name) = (profile.id.clone(), &profile.name);
@@ -699,6 +916,13 @@ impl Shell {
                 None => commands.push((format!("Connect to {name}"), Act::Connect(id.clone()))),
             }
             commands.push((format!("Edit connection {name}"), Act::Edit(id)));
+        }
+        if matches!(self.tabs[self.active].kind, TabKind::Query(_)) {
+            commands.push(("Save statement or selection as a snippet".into(), Act::SaveSnippet));
+        }
+        for snippet in &self.snippets.entries {
+            commands.push((format!("Snippet: {}", snippet.name), Act::Snippet(snippet.sql.clone())));
+            commands.push((format!("Delete snippet: {}", snippet.name), Act::DeleteSnippet(snippet.name.clone())));
         }
         for sql in self.history.entries.iter().take(50) {
             let line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect();
@@ -806,6 +1030,9 @@ impl Shell {
                 .child(
                     TabBar::new("tabs")
                         .segmented()
+                        .min_w_0()
+                        .menu(true)
+                        .track_scroll(&self.tab_scroll)
                         .children(tabs)
                         .selected_index(self.active)
                         .max_width(px(220.))
@@ -929,6 +1156,7 @@ impl Shell {
                         _ => "list-ordered",
                     },
                     Some(Node::Column { .. }) => "columns-2",
+                    Some(Node::Part { .. }) => "key-round",
                     _ => "folder",
                 };
                 let chevron = entry
@@ -969,7 +1197,7 @@ impl Shell {
                             Some(Node::Object { connection, object }) => {
                                 Some(Act::Inspect(connection.clone(), object.clone()))
                             }
-                            Some(Node::Column { connection, table, .. }) => {
+                            Some(Node::Column { connection, table, .. } | Node::Part { connection, table, .. }) => {
                                 Some(Act::Inspect(connection.clone(), table.clone()))
                             }
                             _ => None,
@@ -1005,7 +1233,7 @@ impl Shell {
                 }
                 _ => {}
             }
-            if let Some(Node::Column { name, .. }) = nodes.get(&id) {
+            if let Some(Node::Column { name, .. } | Node::Part { name, .. }) = nodes.get(&id) {
                 let name = name.clone();
                 menu = menu.item(PopupMenuItem::new("Copy name").on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
@@ -1028,6 +1256,21 @@ impl Shell {
             if let Some(Node::Object { connection, object }) = nodes.get(&id)
                 && is_relation(object.kind)
             {
+                let (shell, connection_id, table) = (menu_shell.clone(), connection.clone(), object.clone());
+                menu = menu.item(PopupMenuItem::new("Export data…").on_click(move |_, window, cx| {
+                    let act = Act::Export(connection_id.clone(), table.clone());
+                    shell.update(cx, |this, cx| this.run_act(act, window, cx));
+                }));
+                if object.kind == ObjectKind::Table {
+                    menu = menu.separator();
+                    for (label, rename) in [("Script as RENAME", true), ("Script as TRUNCATE", false)] {
+                        let (shell, id, table) = (menu_shell.clone(), connection.clone(), object.clone());
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let (id, table) = (id.clone(), table.clone());
+                            shell.update(cx, |this, cx| this.script_change(id, table, rename, window, cx));
+                        }));
+                    }
+                }
                 let shell = menu_shell.clone();
                 let (connection, object) = (connection.clone(), object.clone());
                 menu = menu.separator().item(PopupMenuItem::new("Script as DROP").on_click(move |_, window, cx| {
@@ -1104,25 +1347,23 @@ impl Shell {
                 .cursor_pointer()
         };
         let muted = cx.theme().muted_foreground;
-        let connections = self.store.connections.iter().map(|profile| {
+        // Recently used first, the rest in the order they were added.
+        let mut ordered: Vec<&ConnectionProfile> = self.store.connections.iter().collect();
+        let recent = &self.recent.connections;
+        ordered.sort_by_key(|p| recent.iter().position(|id| *id == p.id).unwrap_or(recent.len()));
+        let connections = ordered.into_iter().map(|profile| {
             let id = profile.id.clone();
-            let live = self.live.get(&id);
             let place = match &profile.target {
                 Target::File { path } => path.display().to_string(),
                 Target::Host(h) => format!("{}:{}", h.host, h.port),
                 Target::Http(h) => h.url.clone(),
                 Target::Odbc { .. } => "ODBC".into(),
             };
-            let state = match live {
-                Some(l) if l.busy => "Connecting…".to_owned(),
-                Some(l) if l.connection.is_some() => {
-                    let tables: Vec<&Table> = l.catalog.schemas.iter().flat_map(|s| &s.tables).collect();
-                    let size: u64 = tables.iter().filter_map(|t| t.size_bytes).sum();
-                    let size = if size > 0 { format!(", {:.1} MB", size as f64 / 1_048_576.) } else { String::new() };
-                    format!("Connected: {} tables{size}", tables.len())
-                }
-                Some(l) if l.error.is_some() => "Failed".into(),
-                _ => "Not connected".into(),
+            let state = match self.live.get(&id) {
+                Some(l) if l.busy => "Connecting…",
+                Some(l) if l.connection.is_some() => "Connected",
+                Some(l) if l.error.is_some() => "Failed",
+                _ => "Not connected",
             };
             card(format!("card-{id}").into(), cx)
                 .child(
@@ -1148,23 +1389,64 @@ impl Shell {
             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)));
         let cards = h_flex().flex_wrap().gap_3().children(connections.collect::<Vec<_>>()).child(new);
 
-        let recent = self.history.entries.iter().take(8).enumerate().map(|(i, sql)| {
+        let databases = self.databases();
+        let largest = databases.iter().filter_map(|d| d.bytes).max().unwrap_or(1).max(1);
+        let databases = h_flex().flex_wrap().gap_3().children(databases.into_iter().map(|database| {
+            let share = database.bytes.map_or(0., |b| (b as f32 / largest as f32).max(0.02));
+            let size = database.bytes.map_or_else(|| "size not reported".into(), bytes_text);
+            let mut counts = format!("{} tables", database.tables);
+            if let Some(rows) = database.rows {
+                counts.push_str(&format!("  ·  about {rows} rows"));
+            }
+            let id = database.connection.clone();
+            card(format!("db-{id}").into(), cx)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(icon("database-zap").small().text_color(cx.theme().primary))
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(database.name)),
+                )
+                .child(div().flex_none().text_xs().text_color(muted).child(counts))
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(cx.theme().border)
+                        .child(div().h_full().rounded_full().bg(cx.theme().primary).w(relative(share))),
+                )
+                .child(div().flex_none().text_xs().text_color(muted).child(size))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.new_query(Some(id.clone()), String::new(), window, cx)),
+                )
+        }));
+
+        let row = |id: ElementId, cx: &App| {
+            let hover = cx.theme().list_hover;
+            div().id(id).px_2().py_1().rounded(px(6.)).text_sm().truncate().cursor_pointer().hover(move |d| d.bg(hover))
+        };
+        let tables = self.recent.tables.iter().enumerate().filter_map(|(i, table)| {
+            let connection = self.profile(&table.connection)?;
+            let place = table.schema.as_ref().map_or(table.name.clone(), |s| format!("{s}.{}", table.name));
+            let table = table.clone();
+            Some(
+                row(("recent-table", i).into(), cx)
+                    .child(format!("{place}  ·  {}", connection.name))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_table(table.clone(), window, cx))),
+            )
+        });
+        let tables: Vec<_> = tables.collect();
+        let queries = self.history.entries.iter().take(8).enumerate().map(|(i, sql)| {
             let sql = sql.clone();
             let line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
-            div()
-                .id(("recent", i))
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .text_sm()
-                .truncate()
+            row(("recent", i).into(), cx)
                 .font_family(cx.theme().mono_font_family.clone())
-                .cursor_pointer()
-                .hover(|d| d.bg(cx.theme().list_hover))
                 .child(line)
                 .on_click(cx.listener(move |this, _, window, cx| this.new_query(None, sql.clone(), window, cx)))
         });
         let section = |title: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(title);
+        let connected = self.live.values().any(|l| l.connection.is_some());
         div()
             .id("home")
             .size_full()
@@ -1176,11 +1458,38 @@ impl Shell {
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Entity SQL Viewer"))
                     .child(section("Connections"))
                     .child(cards)
+                    .when(connected, |home| home.child(section("Databases")).child(databases))
+                    .when(!tables.is_empty(), |home| {
+                        home.child(section("Recent tables")).child(v_flex().children(tables))
+                    })
                     .when(!self.history.entries.is_empty(), |home| {
-                        home.child(section("Recent queries")).child(v_flex().children(recent.collect::<Vec<_>>()))
+                        home.child(section("Recent queries")).child(v_flex().children(queries.collect::<Vec<_>>()))
                     }),
             )
             .into_any_element()
+    }
+
+    /// What the Home page tells about each open connection.
+    fn databases(&self) -> Vec<Database> {
+        let open = self.store.connections.iter().filter_map(|p| Some((p, self.live.get(&p.id)?)));
+        open.filter(|(_, l)| l.connection.is_some())
+            .map(|(profile, live)| {
+                let tables: Vec<&Table> = live.catalog.schemas.iter().flat_map(|s| &s.tables).collect();
+                let sizes: Vec<u64> = tables.iter().filter_map(|t| t.size_bytes).collect();
+                let file = match &profile.target {
+                    Target::File { path } => std::fs::metadata(path).ok().map(|m| m.len()),
+                    _ => None,
+                };
+                let rows: Vec<u64> = tables.iter().filter_map(|t| t.row_estimate).collect();
+                Database {
+                    connection: profile.id.clone(),
+                    name: profile.name.clone(),
+                    tables: tables.len(),
+                    rows: (!rows.is_empty()).then(|| rows.iter().sum()),
+                    bytes: (!sizes.is_empty()).then(|| sizes.iter().sum()).or(file),
+                }
+            })
+            .collect()
     }
 
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1209,6 +1518,45 @@ impl Shell {
         };
         let dark = toggle("dark", self.settings.dark, |s| s.dark = !s.dark, cx);
         let history = toggle("history", self.settings.history, |s| s.history = !s.history, cx);
+        let mica = toggle("mica", self.settings.mica, |s| s.mica = !s.mica, cx);
+        let swatch = |id: usize, color: Option<u32>, selected: bool, cx: &mut Context<Self>| {
+            div()
+                .id(("accent", id))
+                .size_5()
+                .rounded_full()
+                .border_2()
+                .border_color(if selected { cx.theme().foreground } else { cx.theme().border })
+                .when_some(color, |d, c| d.bg(rgb(c)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let value = color.map(|c| format!("#{c:06x}"));
+                    this.accent.update(cx, |input, cx| input.set_value(value.clone().unwrap_or_default(), window, cx));
+                    this.change_settings(cx, |s| s.accent = value);
+                }))
+        };
+        let chosen = self.settings.accent.as_deref().and_then(theme::parse_accent);
+        let swatches: Vec<_> = theme::ACCENTS
+            .iter()
+            .enumerate()
+            .map(|(i, &color)| swatch(i + 1, Some(color), chosen == Some(color), cx))
+            .collect();
+        let accent = h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("accent-windows")
+                    .label("Windows colour")
+                    .outline()
+                    .small()
+                    .selected(self.settings.accent.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.accent.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.change_settings(cx, |s| s.accent = None);
+                    })),
+            )
+            .children(swatches)
+            .child(div().w(px(110.)).child(Input::new(&self.accent).small()))
+            .into_any_element();
         let limits = h_flex()
             .gap_1()
             .children([200_usize, 1000, 10_000, 100_000].map(|limit| {
@@ -1231,6 +1579,13 @@ impl Shell {
                     .max_w(px(720.))
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings"))
                     .child(row("Dark theme", "Off uses the light theme.", dark, cx))
+                    .child(row(
+                        "Mica background",
+                        "Desktop tint on the window frame, when the theme matches Windows.",
+                        mica,
+                        cx,
+                    ))
+                    .child(row("Accent colour", "Selection, icons and primary buttons.", accent, cx))
                     .child(row("Row limit", "Rows a result keeps in the grid.", limits, cx))
                     .child(row("Query history", "Keeps the text of statements that ran.", history, cx))
                     .child(
@@ -1250,11 +1605,13 @@ impl Shell {
         let mut body = v_flex().gap_3().p_3().text_sm();
         let selected = match &self.tabs[self.active].kind {
             TabKind::Query(query) => {
-                query.read(cx).selected.as_ref().map(|s| (s.column.clone(), s.data_type.clone(), s.value.clone()))
+                let selected = query.read(cx).selected.as_ref();
+                selected.map(|s| (s.column.clone(), s.data_type.clone(), s.value.clone(), s.bytes.clone()))
             }
             _ => None,
         };
-        if let Some((column, data_type, value)) = selected {
+        let has_cell = selected.is_some();
+        if let Some((column, data_type, value, bytes)) = selected {
             // Long values are cut so that the panel stays fast.
             let text = value.as_ref().map(|v| v.chars().take(20_000).collect::<String>());
             let copy = value.clone().unwrap_or_default();
@@ -1263,6 +1620,23 @@ impl Shell {
                 .child(div().text_xs().text_color(muted).child(data_type))
                 .child(Button::new("copy-value").label("Copy value").outline().xsmall().on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                }))
+                .children(value.clone().map(|value| {
+                    let content = bytes.clone().unwrap_or_else(|| Arc::new(value.into_bytes()));
+                    Button::new("save-value").label("Save to file…").outline().xsmall().on_click(move |_, _, cx| {
+                        let chosen = cx.prompt_for_new_path(&home(), Some("value"));
+                        let content = content.clone();
+                        let task = cx.background_spawn(async move {
+                            let Ok(Ok(Some(path))) = chosen.await else { return Ok(()) };
+                            std::fs::write(path, content.as_slice())
+                        });
+                        task.detach_and_log_err(cx);
+                    })
+                }))
+                .children(bytes.and_then(|bytes| {
+                    let format = image_format(&bytes)?;
+                    let image = Arc::new(Image::from_bytes(format, bytes.to_vec()));
+                    Some(img(image).max_w_full().max_h(px(320.)))
                 }))
                 .child(div().font_family(mono.clone()).child(text.unwrap_or_else(|| "NULL".into())));
         }
@@ -1286,7 +1660,7 @@ impl Shell {
                     }))
                     .child(div().font_family(mono).text_xs().child(ddl.clone()));
             }
-        } else {
+        } else if !has_cell {
             body = body.child(div().text_color(muted).child("Select an object or a cell to see its details."));
         }
         div().id("inspector").size_full().overflow_y_scroll().border_l_1().border_color(cx.theme().border).child(body)
@@ -1331,6 +1705,38 @@ impl Shell {
     }
 }
 
+/// The kind of picture a binary value holds, by its first bytes.
+fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some(ImageFormat::Png),
+        [0xff, 0xd8, 0xff, ..] => Some(ImageFormat::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(ImageFormat::Gif),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
+        _ => None,
+    }
+}
+
+struct Database {
+    connection: String,
+    name: String,
+    tables: usize,
+    rows: Option<u64>,
+    bytes: Option<u64>,
+}
+
+fn bytes_text(bytes: u64) -> String {
+    match bytes {
+        0..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.),
+        1_048_576..1_073_741_824 => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.),
+    }
+}
+
+fn apply_theme(settings: &Settings, cx: &mut App) {
+    let accent = settings.accent.as_deref().and_then(theme::parse_accent);
+    theme::apply(settings.dark, accent, settings.mica, cx);
+}
+
 fn is_relation(kind: ObjectKind) -> bool {
     matches!(kind, ObjectKind::Table | ObjectKind::View)
 }
@@ -1340,7 +1746,19 @@ fn color_of(name: Option<&str>) -> Option<u32> {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.revealed != self.active {
+            self.revealed = self.active;
+            self.tab_scroll.scroll_to_item(self.active);
+        }
+        if self.mica != Some(self.settings.mica) {
+            self.mica = Some(self.settings.mica);
+            window.set_background_appearance(if self.settings.mica {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
         let content = match &self.tabs[self.active].kind {
             TabKind::Home => self.home(cx),
             TabKind::Query(query) => query.clone().into_any_element(),
@@ -1352,7 +1770,7 @@ impl Render for Shell {
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().colors.list)
             .overflow_hidden()
             .child(content);
         let body = h_resizable("body")

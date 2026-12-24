@@ -29,11 +29,14 @@ pub struct Settings {
     pub inspector: bool,
     pub sidebar: bool,
     pub history: bool,
+    pub mica: bool,
+    /// `#rrggbb`; `None` follows the Windows accent colour.
+    pub accent: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { dark: true, row_limit: 1000, inspector: true, sidebar: true, history: true }
+        Self { dark: true, row_limit: 1000, inspector: true, sidebar: true, history: true, mica: true, accent: None }
     }
 }
 
@@ -70,6 +73,53 @@ impl History {
         self.entries.insert(0, sql.to_owned());
         self.entries.truncate(HISTORY);
     }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snippets {
+    pub entries: Vec<Snippet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snippet {
+    pub name: String,
+    pub sql: String,
+}
+
+impl Snippets {
+    /// Named after its first line; saving the same name again replaces it.
+    pub fn add(&mut self, sql: &str) {
+        let line = sql.trim().lines().next().unwrap_or_default();
+        let name: String = line.trim_start_matches("--").trim().chars().take(60).collect();
+        self.entries.retain(|s| s.name != name);
+        self.entries.insert(0, Snippet { name, sql: sql.to_owned() });
+    }
+}
+
+const RECENT: usize = 8;
+
+/// Connections and tables opened lately, newest first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recent {
+    pub connections: Vec<String>,
+    pub tables: Vec<RecentTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentTable {
+    pub connection: String,
+    pub schema: Option<String>,
+    pub name: String,
+    pub view: bool,
+}
+
+/// Puts `entry` first, once.
+pub fn remember<T: PartialEq>(list: &mut Vec<T>, entry: T) {
+    list.retain(|e| *e != entry);
+    list.insert(0, entry);
+    list.truncate(RECENT);
 }
 
 /// A missing or damaged file gives the default; these files hold nothing that cannot be set again.
@@ -118,5 +168,16 @@ mod tests {
             history.add(sql);
         }
         assert_eq!(history.entries, ["SELECT 1"]);
+
+        let mut recent = Vec::new();
+        for n in (0..12).chain([5]) {
+            remember(&mut recent, n);
+        }
+        assert_eq!(recent, [5, 11, 10, 9, 8, 7, 6, 4]);
+        let mut snippets = Snippets::default();
+        for sql in ["-- all\nSELECT 1", "SELECT 2", "-- all\nSELECT 3"] {
+            snippets.add(sql);
+        }
+        assert_eq!(snippets.entries.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["all", "SELECT 2"]);
     }
 }

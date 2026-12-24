@@ -4,25 +4,32 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::highlighter::Diagnostic;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::*;
 use sqv_core::transfer::{Format, InsertTarget, TextOptions, export, plain};
-use sqv_core::{Batch, CancelToken, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Session, sql};
+use sqv_core::{
+    Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Session, Value, sql,
+};
 use sqv_drivers::Connection;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::UnboundedSender;
 
+use crate::complete::Completions;
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid};
 use crate::{icon, rt};
 
-actions!(query, [RunStatement, RunScript, Stop]);
+actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenScript, SaveScript]);
 
 pub enum QueryEvent {
     /// Statements that ran without error.
     Ran(Vec<String>),
+    /// The script was opened from or saved to a file of this name.
+    Named(String),
     /// A statement may have changed the schema.
     SchemaChanged(String),
 }
@@ -33,8 +40,15 @@ struct ResultSet {
     message: String,
 }
 
+/// What a running script reports while it runs.
+enum Progress {
+    Statement(String),
+    Columns(Vec<ResultColumn>),
+    Rows(Vec<Row>),
+    Done(String),
+}
+
 struct Outcome {
-    results: Vec<ResultSet>,
     ran: Vec<String>,
     error: Option<String>,
     in_transaction: bool,
@@ -44,6 +58,8 @@ pub struct Selected {
     pub column: String,
     pub data_type: String,
     pub value: Option<String>,
+    /// The bytes, when the value is binary.
+    pub bytes: Option<Arc<Vec<u8>>>,
 }
 
 type SharedSession = Arc<Mutex<Option<Box<dyn Session>>>>;
@@ -61,11 +77,15 @@ pub struct QueryTab {
     current: usize,
     running: Option<CancelToken>,
     error: Option<String>,
+    /// Run the whole script as soon as the connection is up.
+    pending: bool,
     autocommit: bool,
     pub in_transaction: bool,
     row_limit: usize,
     pub selected: Option<Selected>,
     pub status: String,
+    /// The file the text was opened from or saved to.
+    file: Option<std::path::PathBuf>,
     _events: Vec<Subscription>,
 }
 
@@ -73,7 +93,7 @@ impl EventEmitter<QueryEvent> for QueryTab {}
 
 impl QueryTab {
     pub fn new(connection_id: Option<String>, text: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").default_value(text));
+        let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").searchable(true).default_value(text));
         let table = cx.new(|cx| TableState::new(Grid::default(), window, cx).cell_selectable(true).col_movable(false));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter rows"));
         let events = vec![
@@ -93,6 +113,10 @@ impl QueryTab {
                         column: c.name.clone(),
                         data_type: c.data_type.clone(),
                         value: grid.value(row, column).and_then(plain),
+                        bytes: match grid.value(row, column) {
+                            Some(Value::Bytes(bytes)) => Some(Arc::new(bytes.clone())),
+                            _ => None,
+                        },
                     });
                     cx.notify();
                 }
@@ -118,11 +142,13 @@ impl QueryTab {
             current: 0,
             running: None,
             error: None,
+            pending: false,
             autocommit: true,
             in_transaction: false,
             row_limit: 1000,
             selected: None,
             status: String::new(),
+            file: None,
             _events: events,
         }
     }
@@ -141,6 +167,24 @@ impl QueryTab {
             self.in_transaction = false;
         }
         (self.connection, self.dialect, self.read_only) = (connection, dialect, read_only);
+    }
+
+    /// Runs the script now, or when the connection that is being opened arrives.
+    pub fn run_when_connected(&mut self, cx: &mut Context<Self>) {
+        self.pending = self.connection.is_none();
+        if !self.pending {
+            self.run(true, cx);
+        }
+    }
+
+    /// Offers the objects of `catalog` while typing.
+    pub fn complete_with(&mut self, catalog: Arc<Catalog>, cx: &mut Context<Self>) {
+        let provider = Completions::provider(catalog, self.dialect);
+        self.editor.update(cx, |editor, _| editor.lsp_mut().completion_provider = Some(provider));
+        if self.pending && self.connection.is_some() {
+            self.pending = false;
+            self.run(true, cx);
+        }
     }
 
     /// Stops what runs and rolls back what is open.
@@ -211,16 +255,23 @@ impl QueryTab {
         let token = CancelToken::new();
         self.running = Some(token.clone());
         self.error = None;
+        self.mark_error(cx);
         self.results.clear();
+        self.current = 0;
         self.selected = None;
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().set(Arc::default());
+            table.refresh(cx);
+        });
         self.status = "Running…".into();
         let session = self.session.clone();
         let (autocommit, in_transaction, limit) = (self.autocommit, self.in_transaction, self.row_limit.max(1));
         let dialect = self.dialect;
         let started = Instant::now();
+        let (progress, mut steps) = tokio::sync::mpsc::unbounded_channel();
         let task = rt().spawn(async move {
             let mut slot = session.lock().await;
-            let mut outcome = Outcome { results: Vec::new(), ran: Vec::new(), error: None, in_transaction };
+            let mut outcome = Outcome { ran: Vec::new(), error: None, in_transaction };
             if slot.is_none() {
                 match connection.driver.session().await {
                     Ok(new) => *slot = Some(new),
@@ -231,6 +282,7 @@ impl QueryTab {
                 }
             }
             let Some(session) = slot.as_mut() else { return outcome };
+            let mut lost = false;
             for (line, statement) in statements {
                 let word = sql::first_word(&statement);
                 let controls = ["BEGIN", "START", "COMMIT", "ROLLBACK", "END", "SET"].contains(&word.as_str());
@@ -243,8 +295,9 @@ impl QueryTab {
                     outcome.in_transaction = true;
                 }
                 let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
-                match run_one(session.as_mut(), &statement, opts, limit).await {
-                    Ok(set) => {
+                let _ = progress.send(Progress::Statement(statement.clone()));
+                match run_one(session.as_mut(), &statement, opts, limit, &progress).await {
+                    Ok(()) => {
                         let upper = statement.to_ascii_uppercase();
                         match word.as_str() {
                             // In T-SQL `BEGIN` alone only opens a block.
@@ -257,21 +310,31 @@ impl QueryTab {
                             _ => {}
                         }
                         outcome.ran.push(statement);
-                        outcome.results.push(set);
                     }
                     Err(e) => {
                         // Cancelling on SQL Server closes the connection, which rolls back.
                         if dialect == Dialect::MsSql && matches!(e, DbError::Cancelled) {
                             outcome.in_transaction = false;
                         }
+                        lost = matches!(e, DbError::Connect(_) | DbError::Tls(_));
                         outcome.error = Some(describe(e, line));
                         break;
                     }
                 }
             }
+            // A dead connection is dropped, so that the next run opens a new one.
+            if lost {
+                *slot = None;
+                outcome.in_transaction = false;
+            }
             outcome
         });
         cx.spawn(async move |this, cx| {
+            while let Some(step) = steps.recv().await {
+                if this.update(cx, |this, cx| this.progress(step, cx)).is_err() {
+                    break;
+                }
+            }
             let outcome = task.await;
             this.update(cx, |this, cx| {
                 this.running = None;
@@ -286,20 +349,63 @@ impl QueryTab {
         cx.notify();
     }
 
+    /// Puts what has arrived of the running statement on screen.
+    fn progress(&mut self, step: Progress, cx: &mut Context<Self>) {
+        if let Progress::Statement(sql) = step {
+            self.results.push(ResultSet { sql, data: Arc::default(), message: String::new() });
+            return;
+        }
+        let Some(index) = self.results.len().checked_sub(1) else { return };
+        match step {
+            Progress::Statement(_) => {}
+            Progress::Columns(columns) => {
+                Arc::make_mut(&mut self.results[index].data).columns = columns;
+                self.show(index, cx);
+            }
+            Progress::Rows(rows) => {
+                let first = self.results[index].data.rows.is_empty();
+                // The grid lets go of the rows first, so that appending does not copy them.
+                if self.current == index {
+                    self.table.update(cx, |table, _| table.delegate_mut().data = Arc::default());
+                }
+                Arc::make_mut(&mut self.results[index].data).rows.extend(rows);
+                if first || self.current != index {
+                    // The column widths follow the first rows.
+                    if self.current == index {
+                        self.show(index, cx);
+                    }
+                } else {
+                    let data = self.results[index].data.clone();
+                    self.table.update(cx, |table, cx| {
+                        table.delegate_mut().append(data);
+                        cx.notify();
+                    });
+                }
+                self.status = format!("Running…  {} rows", self.results[index].data.rows.len());
+                cx.notify();
+            }
+            Progress::Done(message) => self.results[index].message = message,
+        }
+    }
+
     fn finished(&mut self, outcome: Outcome, started: Instant, cx: &mut Context<Self>) {
         self.in_transaction = outcome.in_transaction;
         self.error = outcome.error;
+        self.mark_error(cx);
         let elapsed = started.elapsed();
-        self.status = match outcome.results.last() {
+        self.status = match self.results.last() {
             _ if self.error.is_some() => "Failed".into(),
             Some(last) => format!("{}  ·  {:.3} s", last.message, elapsed.as_secs_f64()),
             None => String::new(),
         };
-        if !outcome.results.is_empty() {
-            self.results = outcome.results;
-            // The last result with rows is what the user most likely wants.
-            let last = self.results.iter().rposition(|r| !r.data.columns.is_empty()).unwrap_or(self.results.len() - 1);
-            self.show(last, cx);
+        // A statement that failed before returning anything has nothing to show.
+        self.results.retain(|r| !r.message.is_empty() || !r.data.columns.is_empty());
+        // The last result with rows is what the user most likely wants.
+        let last = self.results.iter().rposition(|r| !r.data.columns.is_empty());
+        if let Some(index) = last.or_else(|| self.results.len().checked_sub(1))
+            && (index != self.current || self.results[index].data.columns.is_empty())
+        {
+            self.show(index, cx);
         }
         let changes_schema = |s: &String| ["CREATE", "DROP", "ALTER", "RENAME"].contains(&sql::first_word(s).as_str());
         if outcome.ran.iter().any(changes_schema)
@@ -308,6 +414,25 @@ impl QueryTab {
             cx.emit(QueryEvent::SchemaChanged(id.clone()));
         }
         cx.emit(QueryEvent::Ran(outcome.ran));
+    }
+
+    /// Underlines the line the error names, or clears the last mark.
+    fn mark_error(&mut self, cx: &mut Context<Self>) {
+        let at = self.error.as_deref().and_then(|e| {
+            let line: u32 = e.strip_prefix("Line ")?.split(':').next()?.parse().ok()?;
+            Some((line.saturating_sub(1), e.to_owned()))
+        });
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            let Some(marks) = editor.diagnostics_mut() else { return };
+            marks.clear();
+            if let Some((line, message)) = at {
+                let length = text.lines().nth(line as usize).map_or(0, |l| l.encode_utf16().count());
+                let range = Position::new(line, 0)..Position::new(line, u32::try_from(length).unwrap_or(u32::MAX));
+                marks.push(Diagnostic::new(range, message));
+            }
+            cx.notify();
+        });
     }
 
     fn show(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -336,18 +461,10 @@ impl QueryTab {
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(set) = self.results.get(self.current) else { return };
         let (data, dialect) = (set.data.clone(), self.dialect);
-        let folder = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default();
-        let chosen = cx.prompt_for_new_path(&folder, Some("result.csv"));
+        let chosen = cx.prompt_for_new_path(&home(), Some("result.csv"));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else { return };
-            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-            let format = match extension.as_str() {
-                "tsv" => Format::Tsv,
-                "json" => Format::Json,
-                "sql" => Format::SqlInsert,
-                "xlsx" => Format::Xlsx,
-                _ => Format::Csv,
-            };
+            let format = format_of(&path);
             let file = path.clone();
             let done = rt()
                 .spawn(async move {
@@ -370,6 +487,105 @@ impl QueryTab {
             });
         })
         .detach();
+    }
+
+    /// Reformats the selection, or the whole script.
+    fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let selection = editor.selected_value();
+            if selection.is_empty() {
+                let text = tidy(&editor.value());
+                editor.replace_all(text, window, cx);
+            } else {
+                editor.replace(tidy(&selection), window, cx);
+            }
+        });
+    }
+
+    fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            let selected = editor.selected_range();
+            // Whole lines; a selection that ends at a line start does not take that line.
+            let start = text[..selected.start].rfind('\n').map_or(0, |i| i + 1);
+            let last = if selected.end > selected.start { selected.end - 1 } else { selected.end };
+            let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+            let lines = commented(&text[start..end]);
+            editor.set_selected_range(start..end, cx);
+            editor.replace(lines, window, cx);
+        });
+    }
+
+    fn open_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let file = path.clone();
+            let read = rt().spawn(async move { tokio::fs::read_to_string(&file).await }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match read {
+                    Ok(Ok(text)) => {
+                        this.editor.update(cx, |editor, cx| editor.replace_all(text, window, cx));
+                        this.use_file(path, cx);
+                    }
+                    Ok(Err(e)) => this.error = Some(format!("Cannot open {}: {e}", path.display())),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_script(&mut self, cx: &mut Context<Self>) {
+        let known = self.file.clone();
+        let chosen = known.is_none().then(|| cx.prompt_for_new_path(&home(), Some("query.sql")));
+        cx.spawn(async move |this, cx| {
+            let path = match (known, chosen) {
+                (Some(path), _) => path,
+                (None, Some(chosen)) => {
+                    let Ok(Ok(Some(path))) = chosen.await else { return };
+                    path
+                }
+                (None, None) => return,
+            };
+            let Ok(text) = this.update(cx, |this, cx| this.text(cx)) else { return };
+            let file = path.clone();
+            let written = rt().spawn(async move { tokio::fs::write(&file, text).await }).await;
+            let _ = this.update(cx, |this, cx| {
+                match written {
+                    Ok(Ok(())) => {
+                        this.status = format!("Saved {}", path.display());
+                        this.use_file(path, cx);
+                    }
+                    Ok(Err(e)) => this.error = Some(format!("Cannot save {}: {e}", path.display())),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn use_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if let Some(name) = path.file_name() {
+            cx.emit(QueryEvent::Named(name.to_string_lossy().into_owned()));
+        }
+        self.file = Some(path);
+    }
+
+    /// The selection, else the statement at the cursor: what a snippet is made of.
+    pub fn snippet(&self, cx: &App) -> Option<String> {
+        self.statements(false, cx).into_iter().map(|(_, s)| s).reduce(|all, next| format!("{all};\n{next}"))
+    }
+
+    pub fn insert(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.replace(text, window, cx);
+            editor.focus(window, cx);
+        });
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -424,6 +640,22 @@ impl QueryTab {
                 button("rollback", "Rollback", "undo-2")
                     .disabled(running || !self.in_transaction)
                     .on_click(cx.listener(|this, _, _, cx| this.start(vec![(0, "ROLLBACK".into())], cx))),
+            )
+            .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
+            .child(
+                button("format", "Format", "wand")
+                    .tooltip("Format the selection or the script (Ctrl+Shift+F)")
+                    .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
+            )
+            .child(
+                button("open", "Open", "folder-open")
+                    .tooltip("Open a script file (Ctrl+O)")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_script(window, cx))),
+            )
+            .child(
+                button("save-script", "Save", "save")
+                    .tooltip("Save the script (Ctrl+S)")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_script(cx))),
             )
             .child(div().flex_1())
             .children(self.read_only.then(|| div().text_xs().text_color(cx.theme().danger).child("Read-only")))
@@ -500,44 +732,47 @@ impl QueryTab {
     }
 }
 
-/// Runs one statement and keeps at most `limit` rows of it.
+/// Runs one statement, reporting its result as it arrives and keeping at most `limit` rows of it.
 async fn run_one(
     session: &mut dyn Session,
     statement: &str,
     opts: QueryOpts,
     limit: usize,
-) -> Result<ResultSet, DbError> {
+    progress: &UnboundedSender<Progress>,
+) -> Result<(), DbError> {
     let (out, mut incoming) = tokio::sync::mpsc::channel(2);
     let collect = async move {
-        let mut columns: Vec<ResultColumn> = Vec::new();
-        let mut rows = Vec::new();
-        let mut affected = None;
+        let (mut kept, mut affected, mut more) = (0, None, false);
         while let Some(batch) = incoming.recv().await {
-            match batch {
-                Batch::Columns(c) => columns = c,
-                Batch::Affected(n) => affected = Some(n),
-                Batch::Rows(chunk) => {
-                    rows.extend(chunk);
-                    // Dropping the receiver ends the query; one row more tells that there was more.
-                    if rows.len() > limit {
-                        break;
-                    }
+            let _ = match batch {
+                Batch::Columns(columns) => progress.send(Progress::Columns(columns)),
+                Batch::Affected(n) => {
+                    affected = Some(n);
+                    continue;
                 }
+                Batch::Rows(mut chunk) => {
+                    more = chunk.len() > limit - kept;
+                    chunk.truncate(limit - kept);
+                    kept += chunk.len();
+                    progress.send(Progress::Rows(chunk))
+                }
+            };
+            // Dropping the receiver ends the query; one row more tells that there was more.
+            if more {
+                break;
             }
         }
-        (columns, rows, affected)
+        (kept, affected, more)
     };
-    let (done, (columns, mut rows, affected)) = tokio::join!(session.query(statement, opts, out), collect);
+    let (done, (kept, affected, more)) = tokio::join!(session.query(statement, opts, out), collect);
     done?;
-    let message = if let Some(n) = affected {
-        format!("Done, {n} rows affected")
-    } else if rows.len() > limit {
-        rows.truncate(limit);
-        format!("First {limit} rows (row limit)")
-    } else {
-        format!("{} rows", rows.len())
+    let message = match affected {
+        Some(n) => format!("Done, {n} rows affected"),
+        None if more => format!("First {limit} rows (row limit)"),
+        None => format!("{kept} rows"),
     };
-    Ok(ResultSet { sql: statement.to_owned(), data: Arc::new(Data { columns, rows }), message })
+    let _ = progress.send(Progress::Done(message));
+    Ok(())
 }
 
 /// The server's message, with the line of the editor where it is known.
@@ -550,6 +785,48 @@ fn describe(error: DbError, first_line: usize) -> String {
     }
 }
 
+/// The export format a file name asks for.
+pub fn format_of(path: &std::path::Path) -> Format {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match extension.as_str() {
+        "tsv" => Format::Tsv,
+        "json" => Format::Json,
+        "sql" => Format::SqlInsert,
+        "xlsx" => Format::Xlsx,
+        _ => Format::Csv,
+    }
+}
+
+pub fn home() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default()
+}
+
+fn tidy(sql: &str) -> String {
+    let options = sqlformat::FormatOptions { uppercase: Some(true), ..Default::default() };
+    sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
+}
+
+/// Comments every line with `--`, or uncomments when all of them already are.
+fn commented(lines: &str) -> String {
+    let done = lines.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with("--"));
+    lines
+        .split('\n')
+        .map(|line| {
+            let code = line.trim_start();
+            let indent = &line[..line.len() - code.len()];
+            if code.is_empty() {
+                line.to_owned()
+            } else if done {
+                let rest = code.strip_prefix("--").unwrap_or(code);
+                format!("{indent}{}", rest.strip_prefix(' ').unwrap_or(rest))
+            } else {
+                format!("{indent}-- {code}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
@@ -558,6 +835,10 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &RunStatement, _, cx| this.run(false, cx)))
             .on_action(cx.listener(|this, _: &RunScript, _, cx| this.run(true, cx)))
             .on_action(cx.listener(|this, _: &Stop, _, _| this.cancel()))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveScript, _, cx| this.save_script(cx)))
             .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy(|g, r, c| g.value(r, c).and_then(plain), cx)))
             .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy(|g, r, _| g.row_tsv(r), cx)))
             .on_action(cx.listener(|this, _: &CopyRowJson, _, cx| this.copy(|g, r, _| g.row_json(r), cx)))
@@ -580,5 +861,19 @@ impl Render for QueryTab {
                     )
                     .child(resizable_panel().child(self.results(cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
+    use super::{commented, tidy};
+
+    #[test]
+    fn comments_toggle_and_sql_is_formatted() {
+        let text = "SELECT 1\n\n  FROM t";
+        assert_eq!(commented(text), "-- SELECT 1\n\n  -- FROM t");
+        assert_eq!(commented(&commented(text)), text);
+        assert!(tidy("select a,b from t where a=1").starts_with("SELECT\n"));
     }
 }

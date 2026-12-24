@@ -16,7 +16,7 @@ const CELL: usize = 200;
 
 actions!(grid, [CopyCell, CopyRow, CopyRowJson, CopyRowInsert, CopyAll]);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Data {
     pub columns: Vec<ResultColumn>,
     pub rows: Vec<Row>,
@@ -47,6 +47,12 @@ impl Grid {
             .collect();
         self.data = data;
         self.sorted = None;
+        self.refresh_view();
+    }
+
+    /// The same result with more rows.
+    pub fn append(&mut self, data: Arc<Data>) {
+        self.data = data;
         self.refresh_view();
     }
 
@@ -181,7 +187,8 @@ impl TableDelegate for Grid {
             Some((c, true)) if c == i => shown.descending(),
             _ => shown,
         };
-        if self.data.rows.first().and_then(|r| r.get(i)).and_then(number).is_some() {
+        let sample = self.data.rows.iter().take(100).filter_map(|r| r.get(i)).find(|v| !matches!(v, Value::Null));
+        if sample.and_then(number).is_some() {
             shown = shown.text_right();
         }
         shown

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod complete;
 mod connection;
 mod data;
 mod grid;
@@ -7,6 +8,7 @@ mod objects;
 mod query;
 mod shell;
 mod theme;
+mod workbench;
 
 use std::sync::OnceLock;
 

@@ -1,6 +1,6 @@
 //! The object browser: the sidebar tree of one connection, built from its catalog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqv_core::{Catalog, ObjectKind, ObjectRef, Table};
 
@@ -19,6 +19,12 @@ pub enum Node {
         table: ObjectRef,
         name: String,
     },
+    /// An index, key or foreign key of a table.
+    Part {
+        connection: String,
+        table: ObjectRef,
+        name: String,
+    },
 }
 
 /// A tree row before it becomes a widget item, so that the building is testable.
@@ -33,7 +39,14 @@ pub struct Item {
 }
 
 /// Children of a connection row. `filter` keeps objects whose name contains it, ignoring case.
-pub fn build(connection: &str, catalog: &Catalog, filter: &str, nodes: &mut HashMap<String, Node>) -> Vec<Item> {
+/// A table's columns and keys are built only when its id is in `open`, so that big schemas stay fast.
+pub fn build(
+    connection: &str,
+    catalog: &Catalog,
+    filter: &str,
+    open: &HashSet<String>,
+    nodes: &mut HashMap<String, Node>,
+) -> Vec<Item> {
     let filter = filter.to_lowercase();
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
     let single = catalog.schemas.len() == 1;
@@ -46,7 +59,12 @@ pub fn build(connection: &str, catalog: &Catalog, filter: &str, nodes: &mut Hash
         let tables = schema.tables.iter().filter(|t| matches(&t.name)).map(|table| {
             let reference = object(&table.name, ObjectKind::Table);
             let id = format!("{base}/table/{}", table.name);
-            let children = columns(connection, &id, &reference, table, nodes);
+            let children = if open.contains(&id) {
+                columns(connection, &id, &reference, table, nodes)
+            } else {
+                // Stands in until the table is opened, so that it can be.
+                vec![Item { id: format!("{id}//"), label: "…".into(), ..Default::default() }]
+            };
             nodes.insert(id.clone(), Node::Object { connection: connection.into(), object: reference });
             let detail = table.row_estimate.map(|n| format!("~{n}")).unwrap_or_default();
             Item { id, label: table.name.clone(), detail, folder: true, children, ..Default::default() }
@@ -112,23 +130,50 @@ fn columns(
     table: &Table,
     nodes: &mut HashMap<String, Node>,
 ) -> Vec<Item> {
-    table
-        .columns
-        .iter()
-        .map(|column| {
-            let id = format!("{table_id}/{}", column.name);
-            let node =
-                Node::Column { connection: connection.into(), table: reference.clone(), name: column.name.clone() };
-            nodes.insert(id.clone(), node);
-            let mut detail = column.data_type.clone();
-            if table.primary_key.contains(&column.name) {
-                detail.push_str("  PK");
-            } else if table.foreign_keys.iter().any(|f| f.columns.contains(&column.name)) {
-                detail.push_str("  FK");
-            }
-            Item { id, label: column.name.clone(), detail, ..Default::default() }
-        })
-        .collect()
+    let columns = table.columns.iter().map(|column| {
+        let id = format!("{table_id}/{}", column.name);
+        let node = Node::Column { connection: connection.into(), table: reference.clone(), name: column.name.clone() };
+        nodes.insert(id.clone(), node);
+        let mut detail = column.data_type.clone();
+        if table.primary_key.contains(&column.name) {
+            detail.push_str("  PK");
+        } else if table.foreign_keys.iter().any(|f| f.columns.contains(&column.name)) {
+            detail.push_str("  FK");
+        }
+        Item { id, label: column.name.clone(), detail, ..Default::default() }
+    });
+    let mut children: Vec<Item> = columns.collect();
+
+    let mut keys = Vec::new();
+    if !table.primary_key.is_empty() {
+        let name = table.primary_key_name.clone().unwrap_or_else(|| "primary key".into());
+        keys.push((name, table.primary_key.join(", ")));
+    }
+    keys.extend(table.foreign_keys.iter().map(|f| (f.name.clone(), format!("-> {}", f.ref_table))));
+    let indexes = table.indexes.iter().map(|i| {
+        let columns: Vec<&str> = i.columns.iter().map(|c| c.name.as_str()).collect();
+        (i.name.clone(), columns.join(", "))
+    });
+    for (title, parts) in [("Keys", keys), ("Indexes", indexes.collect())] {
+        if parts.is_empty() {
+            continue;
+        }
+        let group = format!("{table_id}//{title}");
+        nodes.insert(group.clone(), Node::Group);
+        let parts: Vec<Item> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, detail))| {
+                let id = format!("{group}/{i}");
+                let node = Node::Part { connection: connection.into(), table: reference.clone(), name: name.clone() };
+                nodes.insert(id.clone(), node);
+                Item { id, label: name, detail, ..Default::default() }
+            })
+            .collect();
+        let detail = parts.len().to_string();
+        children.push(Item { id: group, label: title.into(), detail, folder: true, children: parts, expanded: false });
+    }
+    children
 }
 
 /// Lines describing a table for the inspector: keys, indexes, references.
@@ -184,12 +229,16 @@ mod tests {
             ..Default::default()
         };
         let mut nodes = HashMap::new();
-        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &mut nodes);
+        let mut open = HashSet::new();
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &mut nodes);
+        assert_eq!(tree[0].children[0].children[0].label, "…");
+        open.insert("c/main/table/Employee".to_owned());
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &mut nodes);
         assert_eq!(tree.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Tables", "Views"]);
         assert_eq!(tree[0].children[0].children[0].detail, "int  PK");
         assert!(matches!(&nodes[&tree[0].children[1].id], Node::Object { object, .. } if object.name == "project"));
 
-        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &open, &mut nodes);
         assert_eq!(tree[0].children.len(), 1);
         assert!(tree[1].expanded);
     }

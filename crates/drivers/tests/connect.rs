@@ -45,12 +45,16 @@ impl server::Handler for Jump {
 
 /// An SSH server on a free port that accepts `jump` / `right` and forwards TCP.
 async fn ssh_server() -> u16 {
+    ssh_server_on(0).await
+}
+
+async fn ssh_server_on(port: u16) -> u16 {
     let key = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
     let mut config = server::Config::default();
     config.keys = vec![key];
     config.auth_rejection_time = std::time::Duration::ZERO;
     let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
@@ -63,6 +67,14 @@ async fn ssh_server() -> u16 {
         }
     });
     port
+}
+
+/// A jump host for trying the tunnel in the running app: `jump` / `right` on 127.0.0.1:22222.
+#[tokio::test]
+#[ignore = "serves for ten minutes"]
+async fn serve_ssh() {
+    ssh_server_on(22222).await;
+    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
 }
 
 fn jump(port: u16) -> SshTunnel {
@@ -200,9 +212,32 @@ async fn server_over_tls_and_tunnel(engine: Engine, variable: &str, encrypted: &
     let ssh = jump(ssh_server().await);
     drop(open_trusting(&ssh, &known_hosts, &target.host, target.port).await.unwrap());
     target.ssh = Some(ssh);
-    let connection = connect(&profile(engine, Target::Host(target)), &secrets, &known_hosts).await.unwrap();
+    let connection = connect(&profile(engine, Target::Host(target.clone())), &secrets, &known_hosts).await.unwrap();
     assert_eq!(count(&*connection.driver, encrypted).await, 1);
     assert!(!connection.driver.catalog(&Scope::default()).await.unwrap().schemas.is_empty());
+
+    // A pooled connection the server has killed is replaced.
+    let other = connect(&profile(engine, Target::Host(target)), &secrets, &known_hosts).await.unwrap();
+    let db = &*connection.driver;
+    if engine == Engine::SqlServer {
+        // Only `ping` and the catalog reuse connections here, so every other session is ended.
+        db.ping().await.unwrap();
+        let kill = "DECLARE @k nvarchar(max) = ''; SELECT @k += 'KILL ' + CAST(session_id AS varchar(9)) + ';' \
+                    FROM sys.dm_exec_sessions WHERE is_user_process = 1 AND session_id <> @@SPID \
+                    AND database_id = DB_ID(); EXEC(@k)";
+        other.driver.execute(kill).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        db.ping().await.unwrap();
+        return;
+    }
+    let (who, kill) = match engine {
+        Engine::PostgreSql => ("SELECT pg_backend_pid()::bigint", "SELECT pg_terminate_backend({})"),
+        _ => ("SELECT CAST(CONNECTION_ID() AS SIGNED)", "KILL {}"),
+    };
+    let id = count(db, who).await;
+    other.driver.execute(&kill.replace("{}", &id.to_string())).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_ne!(count(db, who).await, id);
 }
 
 #[tokio::test]
@@ -251,4 +286,11 @@ fn secrets_round_trip_through_the_credential_manager() {
     let loaded = loaded.unwrap();
     assert_eq!((loaded.password.as_deref(), loaded.ssh), (Some("p@ss"), None));
     assert!(load_secrets(&id).unwrap().password.is_none(), "removed");
+}
+
+#[tokio::test]
+async fn mssql_tls_and_tunnel() {
+    let encrypted =
+        "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = @@SPID AND encrypt_option = 'TRUE'";
+    server_over_tls_and_tunnel(Engine::SqlServer, "SQV_MSSQL_TLS", encrypted).await;
 }

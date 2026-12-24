@@ -27,6 +27,8 @@ pub struct Connection {
 /// `known_hosts` is the app's list of accepted SSH host keys.
 pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts: &Path) -> Result<Connection> {
     profile.validate()?;
+    // sqlx builds rustls with ring and tiberius with aws-lc, so rustls cannot pick one itself and panics.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let timeout = Duration::from_secs(profile.timeout_secs.max(1).into());
     let dialect = profile.engine.dialect();
     match &profile.target {
@@ -155,4 +157,11 @@ fn mysql_options(target: &HostTarget, host: &str, port: u16, password: Option<&s
         options = options.ssl_client_key(file);
     }
     options
+}
+
+/// A driver that needs no tunnel, for the engines connected outside this crate.
+impl From<Box<dyn Driver>> for Connection {
+    fn from(driver: Box<dyn Driver>) -> Self {
+        Self { driver, _tunnel: None }
+    }
 }

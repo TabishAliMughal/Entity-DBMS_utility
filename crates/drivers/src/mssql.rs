@@ -228,10 +228,12 @@ impl MsSqlDriver {
     }
 
     async fn conn(&self) -> Result<Conn> {
-        let pooled = self.idle().pop();
-        match pooled {
-            Some(conn) => Ok(conn),
-            None => open(&self.config, self.timeout).await,
+        loop {
+            let Some(mut conn) = self.idle().pop() else { return open(&self.config, self.timeout).await };
+            // The server may have dropped an idle connection; a dead one is discarded here.
+            if fetch_on(&mut conn, "SELECT 1").await.is_ok() {
+                return Ok(conn);
+            }
         }
     }
 

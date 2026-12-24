@@ -6,6 +6,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-stream = "0.3.6"
+async-trait = "0.1.92"
+duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"], optional = true }
+serde_json = "1.0.157"
+sqv-core = { version = "0.1.0", path = "../core" }
+sqv-drivers = { version = "0.1.0", path = "../drivers" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[features]
+default = ["duckdb"]
+duckdb = ["dep:duckdb"]
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

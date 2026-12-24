@@ -10,7 +10,8 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, S
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, SshTunnel, Target, TlsMode};
-use sqv_drivers::{Secrets, connect, store, trust_host_key};
+use sqv_drivers::{Secrets, store, trust_host_key};
+use sqv_drivers_extra::{DuckDbDriver, connect};
 
 use crate::{data, icon, rt};
 
@@ -19,8 +20,9 @@ pub const COLORS: [(&str, u32); 5] =
     [("red", 0xe5484d), ("orange", 0xf76b15), ("yellow", 0xffc53d), ("green", 0x46a758), ("blue", 0x3e8ed0)];
 
 /// Engines with a driver; the server flavour is detected after connecting.
-const ENGINES: [(Engine, &str, u16); 4] = [
+const ENGINES: [(Engine, &str, u16); 5] = [
     (Engine::Sqlite, "SQLite", 0),
+    (Engine::DuckDb, "DuckDB", 0),
     (Engine::PostgreSql, "PostgreSQL", 5432),
     (Engine::MySql, "MySQL / MariaDB", 3306),
     (Engine::SqlServer, "SQL Server", 1433),
@@ -35,7 +37,13 @@ const TLS: [(TlsMode, &str); 5] = [
 ];
 
 pub enum FormEvent {
-    Save { profile: Box<ConnectionProfile>, secrets: Secrets, connect: bool },
+    Save {
+        profile: Box<ConnectionProfile>,
+        secrets: Secrets,
+        connect: bool,
+    },
+    /// Open a new form filled like this one.
+    Duplicate(Box<ConnectionProfile>, Secrets),
     Delete(String),
 }
 
@@ -57,6 +65,10 @@ pub struct ConnectionForm {
     password: Entity<InputState>,
     database: Entity<InputState>,
     ca_file: Entity<InputState>,
+    cert_file: Entity<InputState>,
+    key_file: Entity<InputState>,
+    group: Entity<InputState>,
+    timeout: Entity<InputState>,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -98,6 +110,7 @@ impl ConnectionForm {
             saved: profile.is_some(),
             engine: profile.as_ref().map_or(Engine::Sqlite, |p| match p.engine.dialect() {
                 sqv_core::Dialect::Sqlite => Engine::Sqlite,
+                sqv_core::Dialect::DuckDb => Engine::DuckDb,
                 sqv_core::Dialect::MySql => Engine::MySql,
                 sqv_core::Dialect::MsSql => Engine::SqlServer,
                 _ => Engine::PostgreSql,
@@ -114,6 +127,14 @@ impl ConnectionForm {
             password: input(secrets.password.unwrap_or_default(), "Password", true),
             database: input(host.database.clone().unwrap_or_default(), "Database (optional)", false),
             ca_file: input(path(&host.ca_file), "CA certificate file (optional)", false),
+            cert_file: input(path(&host.client_cert_file), "Client certificate (optional)", false),
+            key_file: input(path(&host.client_key_file), "Client key (optional)", false),
+            group: input(
+                profile.as_ref().and_then(|p| p.group.clone()).unwrap_or_default(),
+                "Folder in the sidebar (optional)",
+                false,
+            ),
+            timeout: input(profile.as_ref().map_or(15, |p| p.timeout_secs).to_string(), "Seconds", false),
             ssh_host: input(ssh.as_ref().map(|s| s.host.clone()).unwrap_or_default(), "SSH server", false),
             ssh_port: input(ssh.as_ref().map_or(22, |s| s.port).to_string(), "Port", false),
             ssh_user: input(ssh.as_ref().map(|s| s.user.clone()).unwrap_or_default(), "SSH user", false),
@@ -148,7 +169,7 @@ impl ConnectionForm {
             Some(Target::Host(h)) => h.clone(),
             _ => HostTarget::default(),
         };
-        let target = if self.engine == Engine::Sqlite {
+        let target = if self.engine.capabilities().file_based {
             let path = text(&self.file).trim_matches('"').to_owned();
             if path.is_empty() {
                 return Err("Choose a database file".into());
@@ -175,6 +196,8 @@ impl ConnectionForm {
                 database: optional(&self.database),
                 tls: self.tls,
                 ca_file: optional(&self.ca_file).map(Into::into),
+                client_cert_file: optional(&self.cert_file).map(Into::into),
+                client_key_file: optional(&self.key_file).map(Into::into),
                 ssh,
                 ..original_host
             })
@@ -188,16 +211,20 @@ impl ConnectionForm {
             id: self.id.clone(),
             name,
             engine: self.engine,
-            group: self.original.as_ref().and_then(|p| p.group.clone()),
+            group: optional(&self.group),
             color: self.color.clone(),
             read_only: self.read_only,
-            timeout_secs: self.original.as_ref().map_or(15, |p| p.timeout_secs),
+            timeout_secs: text(&self.timeout)
+                .parse()
+                .ok()
+                .filter(|n| (1..=3600).contains(n))
+                .ok_or("The timeout must be 1 to 3600 seconds")?,
             target,
         };
         profile.validate().map_err(|e| e.to_string())?;
         // An empty password is a valid one, and storing nothing means the same.
         let secret = |i: &Entity<InputState>| Some(i.read(cx).value().to_string()).filter(|s| !s.is_empty());
-        let host = self.engine != Engine::Sqlite;
+        let host = !self.engine.capabilities().file_based;
         let secrets = Secrets {
             password: secret(&self.password).filter(|_| host),
             ssh: secret(&self.ssh_secret).filter(|_| host && self.ssh),
@@ -257,8 +284,10 @@ impl ConnectionForm {
 
     fn browse(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
         let folder = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let duckdb = self.engine == Engine::DuckDb;
         let chosen = if create {
-            let path = cx.prompt_for_new_path(&folder, Some("database.db"));
+            let name = if duckdb { "database.duckdb" } else { "database.db" };
+            let path = cx.prompt_for_new_path(&folder, Some(name));
             cx.background_spawn(async move { path.await.ok()?.ok()? })
         } else {
             let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -271,13 +300,9 @@ impl ConnectionForm {
         };
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = chosen.await else { return };
-            // An empty file is an empty SQLite database; an existing one is left alone.
-            if create
-                && let Err(e) = std::fs::File::options().write(true).create_new(true).open(&path)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
+            if create && let Err(e) = new_database(path.clone(), duckdb).await {
                 let _ = this.update(cx, |this, cx| {
-                    this.message = Some((false, e.to_string()));
+                    this.message = Some((false, e));
                     cx.notify();
                 });
                 return;
@@ -287,6 +312,19 @@ impl ConnectionForm {
             });
         })
         .detach();
+    }
+}
+
+/// Creates an empty database; an existing file is left alone.
+async fn new_database(path: PathBuf, duckdb: bool) -> Result<(), String> {
+    if duckdb {
+        let made = rt().spawn(async move { DuckDbDriver::open(&path, false, true).await.map(drop) }).await;
+        return made.map_err(|e| e.to_string())?.map_err(|e| e.to_string());
+    }
+    // An empty file is an empty SQLite database.
+    match std::fs::File::options().write(true).create_new(true).open(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.to_string()),
+        _ => Ok(()),
     }
 }
 
@@ -304,7 +342,7 @@ fn card(cx: &App) -> Div {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sqlite = self.engine == Engine::Sqlite;
+        let file_based = self.engine.capabilities().file_based;
         let engines = h_flex().gap_1().children(ENGINES.map(|(engine, label, port)| {
             Button::new(label).label(label).outline().small().selected(self.engine == engine).on_click(cx.listener(
                 move |this, _, window, cx| {
@@ -339,6 +377,8 @@ impl Render for ConnectionForm {
             .child(field("Engine", engines, cx))
             .child(field("Name", Input::new(&self.name).small(), cx))
             .child(field("Colour tag", colors, cx))
+            .child(field("Group", Input::new(&self.group).small(), cx))
+            .child(field("Timeout (s)", Input::new(&self.timeout).small(), cx))
             .child(field(
                 "",
                 Checkbox::new("read-only").label("Read-only").checked(self.read_only).on_click(cx.listener(
@@ -350,7 +390,7 @@ impl Render for ConnectionForm {
                 cx,
             ));
 
-        let target = if sqlite {
+        let target = if file_based {
             card(cx).child(field(
                 "Database file",
                 h_flex()
@@ -389,6 +429,8 @@ impl Render for ConnectionForm {
                 .child(field("Database", Input::new(&self.database).small(), cx))
                 .child(field("TLS", tls, cx))
                 .child(field("CA file", Input::new(&self.ca_file).small(), cx))
+                .child(field("Client cert", Input::new(&self.cert_file).small(), cx))
+                .child(field("Client key", Input::new(&self.key_file).small(), cx))
                 .child(field(
                     "",
                     Checkbox::new("ssh").label("Connect through an SSH tunnel").checked(self.ssh).on_click(
@@ -434,6 +476,18 @@ impl Render for ConnectionForm {
                     .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
             )
             .child(div().flex_1())
+            .when(self.saved, |row| {
+                row.child(Button::new("duplicate").label("Duplicate").ghost().small().on_click(cx.listener(
+                    |this, _, _, cx| match this.profile(cx) {
+                        Ok((mut profile, secrets)) => {
+                            profile.id = new_id();
+                            profile.name = format!("{} copy", profile.name);
+                            cx.emit(FormEvent::Duplicate(Box::new(profile), secrets));
+                        }
+                        Err(e) => this.message = Some((false, e)),
+                    },
+                )))
+            })
             .when(self.saved, |row| {
                 row.child(
                     Button::new("delete")
