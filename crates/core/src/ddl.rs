@@ -320,7 +320,15 @@ fn create_table(d: Dialect, t: &Table) -> Result<Vec<String>> {
 
     let mut statements = vec![sql];
     for index in indexes {
-        statements.push(create_index(d, t, index)?);
+        // MySQL and TiDB make this index themselves for the foreign key of the same name.
+        let automatic = d == MySql
+            && !index.unique
+            && t.foreign_keys
+                .iter()
+                .any(|k| k.name == index.name && index.columns.iter().map(|c| &c.name).eq(&k.columns));
+        if !automatic {
+            statements.push(create_index(d, t, index)?);
+        }
     }
     if let Some(comment) = &t.comment
         && d != Sqlite

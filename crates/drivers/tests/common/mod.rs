@@ -223,7 +223,9 @@ pub async fn designer(driver: &dyn Driver, schema: Option<&str>) {
     let mut wider = again.clone();
     wider.columns[2].data_type = wide.into();
     wider.columns[3].data_type = long.into();
-    let checked = matches!(d, Dialect::MySql | Dialect::Postgres | Dialect::MsSql | Dialect::Oracle | Dialect::Sqlite);
+    // TiDB accepts a check and forgets it unless the server is set to keep them.
+    let checked = matches!(d, Dialect::MySql | Dialect::Postgres | Dialect::MsSql | Dialect::Oracle | Dialect::Sqlite)
+        && driver.kind() != Engine::TiDb;
     if checked {
         wider.checks.push(format!("{} > 0", d.quote("amount")));
     }
