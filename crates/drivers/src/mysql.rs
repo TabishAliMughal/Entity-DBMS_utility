@@ -350,7 +350,7 @@ impl Driver for MySqlDriver {
 
         // Older servers have no CHECK_CONSTRAINTS table.
         let checks = format!(
-            "SELECT t.table_schema, t.table_name, c.check_clause FROM information_schema.table_constraints t \
+            "SELECT t.table_schema, t.table_name, c.check_clause, c.constraint_name FROM information_schema.table_constraints t \
              JOIN information_schema.check_constraints c ON c.constraint_schema = t.constraint_schema \
              AND c.constraint_name = t.constraint_name WHERE t.constraint_type = 'CHECK' \
              AND t.table_schema IN ({list}) ORDER BY 1, 2, c.constraint_name"
@@ -358,6 +358,7 @@ impl Driver for MySqlDriver {
         for r in self.rows(&checks).await.unwrap_or_default() {
             if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
                 table.checks.push(text(&r, 2).replace("\\'", "'"));
+                table.check_names.push(text(&r, 3));
             }
         }
 
@@ -426,6 +427,23 @@ impl Driver for MySqlDriver {
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         Ok(ExecResult { rows_affected: run(&mut self.conn().await?, sql).await? })
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
+        for value in params {
+            query = match value {
+                Value::Null => query.bind(None::<String>),
+                Value::Bool(v) => query.bind(*v),
+                Value::Int(v) => query.bind(*v),
+                Value::UInt(v) => query.bind(*v),
+                Value::Float(v) => query.bind(*v),
+                Value::Bytes(v) => query.bind(v.clone()),
+                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
+            };
+        }
+        let done = query.execute(&mut *self.conn().await?).await.map_err(map_err)?;
+        Ok(ExecResult { rows_affected: done.rows_affected() })
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

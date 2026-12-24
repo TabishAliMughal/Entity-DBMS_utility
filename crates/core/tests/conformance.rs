@@ -28,6 +28,9 @@ impl Driver for Fake {
         let chunks: Vec<Result<Vec<Row>>> = rows.chunks(size).map(|c| Ok(c.to_vec())).collect();
         Ok(QueryResult { columns: Vec::new(), rows: Box::pin(stream::iter(chunks)) })
     }
+    async fn execute_bound(&self, _: &str, _: &[Value]) -> Result<ExecResult> {
+        Err(DbError::Unsupported("bound values".into()))
+    }
     async fn execute(&self, _: &str) -> Result<ExecResult> {
         Err(DbError::Syntax { message: "no".into(), line: None, column: None })
     }

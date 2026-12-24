@@ -243,7 +243,7 @@ impl PostgresDriver {
 
         for r in self
             .rows(&format!(
-                "SELECT n.nspname, c.relname, pg_get_expr(o.conbin, o.conrelid) \
+                "SELECT n.nspname, c.relname, pg_get_expr(o.conbin, o.conrelid), o.conname \
                  {from} JOIN pg_catalog.pg_constraint o ON o.conrelid = c.oid AND o.contype = 'c' \
                  WHERE {filter} ORDER BY n.nspname, c.relname, o.conname"
             ))
@@ -251,6 +251,7 @@ impl PostgresDriver {
         {
             if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
                 table.checks.push(text(&r, 2));
+                table.check_names.push(text(&r, 3));
             }
         }
 
@@ -514,6 +515,26 @@ impl Driver for PostgresDriver {
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         Ok(ExecResult { rows_affected: run(&mut self.conn().await?, sql).await? })
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
+        for value in params {
+            query = match value {
+                Value::Null => query.bind(None::<String>),
+                Value::Bool(v) => query.bind(*v),
+                Value::Int(v) => query.bind(*v),
+                Value::UInt(v) => match i64::try_from(*v) {
+                    Ok(v) => query.bind(v),
+                    Err(_) => query.bind(v.to_string()),
+                },
+                Value::Float(v) => query.bind(*v),
+                Value::Bytes(v) => query.bind(v.clone()),
+                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
+            };
+        }
+        let done = query.execute(&mut *self.conn().await?).await.map_err(map_err)?;
+        Ok(ExecResult { rows_affected: done.rows_affected() })
     }
 
     async fn apply(&self, statements: &[String]) -> Result<()> {

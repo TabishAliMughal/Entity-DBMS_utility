@@ -1,48 +1,159 @@
 //! SQL for the data editor, the table designer, schema comparison and data search.
 
-use crate::transfer::literal;
+use crate::transfer::{literal, plain};
 use crate::{Column, Dialect, ForeignKey, Index, SchemaChange, Table, TableAction, Value};
 
 /// A cell to write; `None` asks for the column default.
 pub type Cell = Option<Value>;
 
-fn assigned(d: Dialect, cell: &Cell) -> String {
-    cell.as_ref().map_or_else(|| "DEFAULT".into(), |v| literal(d, v))
+/// A data change with the values bound to its placeholders, in order.
+#[derive(Debug, PartialEq)]
+pub struct Statement {
+    pub sql: String,
+    pub params: Vec<Value>,
 }
 
-/// `WHERE` text matching the row by the given (column, original value) pairs.
-pub fn condition(d: Dialect, key: &[(&str, &Value)]) -> String {
-    let parts: Vec<String> = key
-        .iter()
-        .map(|(name, value)| match value {
-            Value::Null => format!("{} IS NULL", d.quote(name)),
-            value => format!("{} = {}", d.quote(name), literal(d, value)),
-        })
-        .collect();
-    parts.join(" AND ")
+impl Statement {
+    /// The statement with its values written out, for the user to read or run by hand.
+    pub fn script(&self, d: Dialect) -> String {
+        let mut out = String::new();
+        let mut params = self.params.iter().enumerate().peekable();
+        let mut rest = self.sql.as_str();
+        // The only quotes in these statements are around names, and a name may look like a placeholder.
+        let mut close = None;
+        while let Some(c) = rest.chars().next() {
+            if close.is_none()
+                && let Some(&(i, value)) = params.peek()
+                && let Some(after) = rest.strip_prefix(&d.placeholder(i + 1, value))
+            {
+                out.push_str(&literal(d, value));
+                params.next();
+                rest = after;
+                continue;
+            }
+            match close {
+                Some(end) if c == end => close = None,
+                None if matches!(c, '"' | '`') => close = Some(c),
+                None if c == '[' => close = Some(']'),
+                _ => {}
+            }
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+        out
+    }
 }
 
-pub fn update(d: Dialect, table: &str, set: &[(&str, &Cell)], key: &[(&str, &Value)]) -> String {
-    let set: Vec<String> = set.iter().map(|(c, v)| format!("{} = {}", d.quote(c), assigned(d, v))).collect();
-    format!("UPDATE {table} SET {} WHERE {}", set.join(", "), condition(d, key))
+struct Binder<'a> {
+    d: Dialect,
+    columns: &'a [Column],
+    params: Vec<Value>,
+}
+
+impl Binder<'_> {
+    /// The expression for one value. NULL is written out: it carries no data, and engines differ
+    /// in what type a bound NULL may have.
+    fn value(&mut self, column: &str, value: &Value) -> String {
+        if *value == Value::Null {
+            return "NULL".into();
+        }
+        let data_type = self.columns.iter().find(|c| c.name == column).map_or("", |c| c.data_type.as_str());
+        let mut value = value.clone();
+        let mut cast = None;
+        match self.d {
+            // PostgreSQL does not convert a bound text by itself, so everything but bytes is sent
+            // as text and cast to the column's type.
+            Dialect::Postgres | Dialect::Redshift if !data_type.is_empty() && !matches!(value, Value::Bytes(_)) => {
+                value = Value::Text(plain(&value).unwrap_or_default());
+                cast = Some(pg_cast(data_type));
+            }
+            // A decimal compared with a string is compared as a double.
+            Dialect::MySql if matches!(value, Value::Decimal(_)) => {
+                let size = data_type.find('(').zip(data_type.find(')')).map(|(a, b)| &data_type[a..=b]);
+                cast = Some(format!("DECIMAL{}", size.unwrap_or("(65,30)")));
+            }
+            // A bound double does not equal the `real` it was read from.
+            Dialect::MsSql if matches!(value, Value::Float(_)) && data_type == "real" => cast = Some("real".into()),
+            _ => {}
+        }
+        let placeholder = self.d.placeholder(self.params.len() + 1, &value);
+        self.params.push(value);
+        match cast {
+            Some(to) => format!("CAST({placeholder} AS {to})"),
+            None => placeholder,
+        }
+    }
+
+    fn cell(&mut self, column: &str, cell: &Cell) -> String {
+        cell.as_ref().map_or_else(|| "DEFAULT".into(), |v| self.value(column, v))
+    }
+
+    /// `WHERE` text matching the row by the given (column, original value) pairs.
+    fn condition(&mut self, key: &[(&str, &Value)]) -> String {
+        let parts: Vec<String> = key
+            .iter()
+            .map(|(name, value)| match value {
+                Value::Null => format!("{} IS NULL", self.d.quote(name)),
+                value => format!("{} = {}", self.d.quote(name), self.value(name, value)),
+            })
+            .collect();
+        parts.join(" AND ")
+    }
+
+    fn finish(self, sql: String) -> Statement {
+        Statement { sql, params: self.params }
+    }
+}
+
+/// A column type without its size, so that the cast cannot cut a value that is too long: the
+/// assignment to the column then reports it.
+fn pg_cast(data_type: &str) -> String {
+    let mut name = String::new();
+    let mut depth = 0;
+    let mut quoted = false;
+    for c in data_type.chars() {
+        quoted ^= c == '"';
+        match c {
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            c if depth == 0 => name.push(c),
+            _ => {}
+        }
+    }
+    // A bare `character` or `bit` means a length of 1.
+    match name.strip_suffix("[]").unwrap_or(&name) {
+        "character" => name.replacen("character", "bpchar", 1),
+        "bit" => name.replacen("bit", "bit varying", 1),
+        _ => name,
+    }
+}
+
+pub fn update(d: Dialect, table: &str, columns: &[Column], set: &[(&str, &Cell)], key: &[(&str, &Value)]) -> Statement {
+    let mut bind = Binder { d, columns, params: Vec::new() };
+    let set: Vec<String> = set.iter().map(|(c, v)| format!("{} = {}", d.quote(c), bind.cell(c, v))).collect();
+    let condition = bind.condition(key);
+    bind.finish(format!("UPDATE {table} SET {} WHERE {condition}", set.join(", ")))
 }
 
 /// Columns left at their default are not named.
-pub fn insert(d: Dialect, table: &str, cells: &[(&str, &Cell)]) -> String {
+pub fn insert(d: Dialect, table: &str, columns: &[Column], cells: &[(&str, &Cell)]) -> Statement {
+    let mut bind = Binder { d, columns, params: Vec::new() };
     let given: Vec<(&str, &Value)> = cells.iter().filter_map(|(c, v)| Some((*c, v.as_ref()?))).collect();
     if given.is_empty() {
-        return match d {
+        return bind.finish(match d {
             Dialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
             _ => format!("INSERT INTO {table} DEFAULT VALUES"),
-        };
+        });
     }
-    let columns: Vec<String> = given.iter().map(|(c, _)| d.quote(c)).collect();
-    let values: Vec<String> = given.iter().map(|(_, v)| literal(d, v)).collect();
-    format!("INSERT INTO {table} ({}) VALUES ({})", columns.join(", "), values.join(", "))
+    let names: Vec<String> = given.iter().map(|(c, _)| d.quote(c)).collect();
+    let values: Vec<String> = given.iter().map(|(c, v)| bind.value(c, v)).collect();
+    bind.finish(format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", ")))
 }
 
-pub fn delete(d: Dialect, table: &str, key: &[(&str, &Value)]) -> String {
-    format!("DELETE FROM {table} WHERE {}", condition(d, key))
+pub fn delete(d: Dialect, table: &str, columns: &[Column], key: &[(&str, &Value)]) -> Statement {
+    let mut bind = Binder { d, columns, params: Vec::new() };
+    let condition = bind.condition(key);
+    bind.finish(format!("DELETE FROM {table} WHERE {condition}"))
 }
 
 /// One page of a table. `filter` is a condition the user wrote; `order` is already quoted.
@@ -116,6 +227,9 @@ pub fn table_diff(old: &Table, new: &Table, renamed: &[(String, String)]) -> Vec
     for key in old_keys.iter().filter(|k| !new.foreign_keys.contains(k)) {
         actions.push(TableAction::DropForeignKey(key.name.clone()));
     }
+    for check in old.checks.iter().filter(|c| !new.checks.contains(c)) {
+        actions.push(TableAction::DropCheck(check.clone()));
+    }
     for i in old_indexes.iter().filter(|i| !new.indexes.contains(i)) {
         actions.push(TableAction::DropIndex(i.name.clone()));
     }
@@ -149,6 +263,9 @@ pub fn table_diff(old: &Table, new: &Table, renamed: &[(String, String)]) -> Vec
     }
     for key in new.foreign_keys.iter().filter(|k| !old_keys.contains(k)) {
         actions.push(TableAction::AddForeignKey(key.clone()));
+    }
+    for check in new.checks.iter().filter(|c| !old.checks.contains(c)) {
+        actions.push(TableAction::AddCheck(check.clone()));
     }
     if old.name != new.name {
         actions.push(TableAction::RenameTable(new.name.clone()));
@@ -203,15 +320,39 @@ mod tests {
     }
 
     #[test]
-    fn statements_quote_and_escape() {
+    fn values_are_bound_not_written() {
         let id = Value::Int(1);
-        let name = Some(Value::Text("O'Hara".into()));
+        let name = Some(Value::Text("O'Hara'; DROP TABLE t --".into()));
+        let s =
+            update(Dialect::MySql, "`t`", &[], &[("name", &name), ("n", &None)], &[("id", &id), ("x", &Value::Null)]);
+        assert_eq!(s.sql, "UPDATE `t` SET `name` = ?, `n` = DEFAULT WHERE `id` = ? AND `x` IS NULL");
+        assert_eq!(s.params, [name.clone().unwrap(), id.clone()]);
+        let odd = delete(Dialect::Sqlite, "\"a?\"", &[], &[("?", &id)]);
+        assert_eq!(odd.script(Dialect::Sqlite), "DELETE FROM \"a?\" WHERE \"?\" = 1");
+        assert_eq!(insert(Dialect::Sqlite, "t", &[], &[("a", &None)]).sql, "INSERT INTO t DEFAULT VALUES");
+        assert_eq!(delete(Dialect::MsSql, "t", &[], &[("id", &id)]).sql, "DELETE FROM t WHERE [id] = @P1");
+
+        let columns =
+            [column("id", "integer"), column("code", "character(3)"), column("at", "timestamp(3) without time zone")];
+        let at = Some(Value::Text("2024-01-02".into()));
+        let s = update(Dialect::Postgres, "t", &columns, &[("code", &name), ("at", &at)], &[("id", &id)]);
         assert_eq!(
-            update(Dialect::MySql, "`t`", &[("name", &name), ("n", &None)], &[("id", &id), ("x", &Value::Null)]),
-            "UPDATE `t` SET `name` = 'O''Hara', `n` = DEFAULT WHERE `id` = 1 AND `x` IS NULL"
+            s.sql,
+            "UPDATE t SET \"code\" = CAST($1 AS bpchar), \"at\" = CAST($2 AS timestamp without time zone) \
+             WHERE \"id\" = CAST($3 AS integer)"
         );
-        assert_eq!(insert(Dialect::Sqlite, "t", &[("a", &None)]), "INSERT INTO t DEFAULT VALUES");
-        assert_eq!(delete(Dialect::MsSql, "t", &[("id", &id)]), "DELETE FROM t WHERE [id] = 1");
+        assert_eq!(s.params[2], Value::Text("1".into()));
+        assert_eq!(pg_cast("character varying(40)[]"), "character varying[]");
+        assert_eq!(pg_cast("bit(4)"), "bit varying");
+
+        let price = Value::Decimal("12345678901234567.01".into());
+        let s = delete(Dialect::MySql, "t", &[column("p", "decimal(20,2)")], &[("p", &price)]);
+        assert_eq!(s.sql, "DELETE FROM t WHERE `p` = CAST(? AS DECIMAL(20,2))");
+        assert_eq!(Dialect::ClickHouse.placeholder(2, &id), "{p2:Int64}");
+    }
+
+    #[test]
+    fn pages_per_dialect() {
         assert!(
             page(Dialect::MsSql, "t", "", "", 200, 100)
                 .ends_with("(SELECT NULL) OFFSET 200 ROWS FETCH NEXT 100 ROWS ONLY")

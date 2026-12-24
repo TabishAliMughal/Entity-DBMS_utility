@@ -77,6 +77,8 @@ async fn d1_protocol() {
     assert!(log.lock().unwrap()[0].starts_with("POST /accounts/acc/d1/database/db-1/raw "));
     let rebuild = db.apply(&["BEGIN".into(), "DROP TABLE t".into()]).await;
     assert!(matches!(rebuild, Err(DbError::Unsupported(_))), "{rebuild:?}");
+    db.execute_bound("UPDATE t SET b = ? WHERE a = ?", &[Value::Text("x'".into()), Value::Int(1)]).await.unwrap();
+    assert!(log.lock().unwrap().last().unwrap().contains(r#""params":["x'","1"]"#));
     let bad = SqliteHttpDriver::d1(&url, "../x", "db", None, false, Duration::from_secs(10)).await;
     assert!(bad.is_err(), "an id cannot change the address");
 }
@@ -113,6 +115,10 @@ async fn snowflake_protocol() {
     assert_eq!(rows[1][1], Value::Null);
     assert!(log.lock().unwrap().iter().any(|l| l.contains(r#""warehouse":"wh""#)));
     assert!(matches!(db.execute("SELEC 1").await, Err(DbError::Syntax { .. })));
+
+    db.execute_bound("UPDATE t SET b = ? WHERE a = ?", &[Value::Text("x'".into()), Value::Int(1)]).await.unwrap();
+    let sent = r#""bindings":{"1":{"type":"TEXT","value":"x'"},"2":{"type":"FIXED","value":"1"}}"#;
+    assert!(log.lock().unwrap().iter().any(|l| l.contains(sent)), "{:?}", log.lock().unwrap());
 
     let opts = QueryOpts::default();
     let token = opts.cancel.clone();

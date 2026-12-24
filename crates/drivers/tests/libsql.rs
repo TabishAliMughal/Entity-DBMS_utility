@@ -56,6 +56,9 @@ async fn server() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM scratch").await, 0, "a failed apply leaves nothing");
     db.execute("DROP TABLE scratch").await.unwrap();
 
+    common::bound_edits(&db).await;
+    common::designer(&db, None).await;
+
     let read_only = SqliteHttpDriver::libsql(&url, None, true, wait).await.unwrap();
     let refused = read_only.execute("DELETE FROM department").await;
     assert!(matches!(refused, Err(DbError::Permission(_))), "{refused:?}");

@@ -704,6 +704,8 @@ impl Shell {
             engine: profile.engine,
             dialect: profile.engine.dialect(),
             read_only: profile.read_only,
+            local: matches!(&profile.target, Target::Host(h)
+                if h.ssh.is_none() && ["localhost", "127.0.0.1", "::1", "."].contains(&h.host.as_str())),
             catalog: live.catalog.clone(),
         })
     }

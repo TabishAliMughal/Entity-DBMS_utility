@@ -101,6 +101,15 @@ async fn server() {
     assert!(db.apply(&statements).await.is_err());
     let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
+    common::bound_edits(&db).await;
+    common::designer(&db, Some("public")).await;
+    common::user_sign_in(&db, "public", "public.department", async |user, password| {
+        let url = std::env::var("SQV_PG_URL").unwrap();
+        let options = PgConnectOptions::from_str(&url).unwrap().username(user).password(password);
+        let driver = PostgresDriver::connect(options, "127.0.0.1", Duration::from_secs(30)).await?;
+        Ok(Box::new(driver) as Box<dyn Driver>)
+    })
+    .await;
 }
 
 #[tokio::test]

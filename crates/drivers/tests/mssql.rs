@@ -35,6 +35,32 @@ async fn open() -> Option<Connection> {
     Some(connect(&profile, &secrets, std::path::Path::new("unused")).await.unwrap())
 }
 
+/// The same server and database, signed in as someone else.
+async fn open_as(user: &str, password: &str) -> Connection {
+    let value = std::env::var("SQV_MSSQL_TEST").unwrap();
+    let parts: Vec<&str> = value.splitn(5, ',').collect();
+    let target = HostTarget {
+        host: parts[0].into(),
+        port: parts[1].parse().unwrap(),
+        user: user.into(),
+        database: Some(parts[4].into()),
+        tls: TlsMode::Require,
+        ..Default::default()
+    };
+    let profile = ConnectionProfile {
+        id: "test".into(),
+        name: "test".into(),
+        engine: Engine::SqlServer,
+        group: None,
+        color: None,
+        read_only: false,
+        timeout_secs: 60,
+        target: Target::Host(target),
+    };
+    let secrets = Secrets { password: Some(password.into()), ssh: None };
+    connect(&profile, &secrets, std::path::Path::new("unused")).await.unwrap()
+}
+
 #[tokio::test]
 async fn server() {
     let Some(connection) = open().await else { return };
@@ -108,6 +134,10 @@ async fn server() {
     assert!(db.apply(&statements).await.is_err());
     let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
+    common::bound_edits(db).await;
+    common::designer(db, Some("dbo")).await;
+    let count = "dbo.department";
+    common::user_sign_in(db, "dbo", count, async |user, password| Ok(open_as(user, password).await.driver)).await;
 }
 
 #[tokio::test]

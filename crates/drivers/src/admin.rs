@@ -9,6 +9,120 @@ use sqv_core::{Admin, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Resu
 const MYSQL_SYSTEM: &str = "('mysql','sys','performance_schema','information_schema','metrics_schema')";
 const CLICKHOUSE_SYSTEM: &str = "('system','information_schema','INFORMATION_SCHEMA')";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserAction {
+    Create,
+    Password,
+    Read,
+    Full,
+    Revoke,
+    Drop,
+}
+
+/// The statements for one change to a user. `user` is `name` or, on MySQL, `name@host`.
+pub fn user_sql(engine: Engine, action: UserAction, user: &str, password: &str, schema: &str) -> Vec<String> {
+    use UserAction::*;
+    let d = engine.dialect();
+    let q = |name: &str| d.quote(name);
+    match d {
+        Dialect::MySql => {
+            let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
+            let who = format!("{}@{}", d.literal(name), d.literal(host));
+            let on = format!("{}.*", q(schema));
+            match action {
+                Create => vec![format!("CREATE USER {who} IDENTIFIED BY {}", d.literal(password))],
+                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {}", d.literal(password))],
+                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
+                Full => vec![format!("GRANT ALL PRIVILEGES ON {on} TO {who}")],
+                Revoke => vec![format!("REVOKE ALL PRIVILEGES ON {on} FROM {who}")],
+                Drop => vec![format!("DROP USER {who}")],
+            }
+        }
+        Dialect::Postgres | Dialect::Redshift => {
+            let (who, on) = (q(user), q(schema));
+            let secret = d.literal(password);
+            match action {
+                Create if d == Dialect::Redshift => vec![format!("CREATE USER {who} PASSWORD {secret}")],
+                Create => vec![format!("CREATE ROLE {who} LOGIN PASSWORD {secret}")],
+                Password => vec![format!("ALTER USER {who} PASSWORD {secret}")],
+                Read => vec![
+                    format!("GRANT USAGE ON SCHEMA {on} TO {who}"),
+                    format!("GRANT SELECT ON ALL TABLES IN SCHEMA {on} TO {who}"),
+                ],
+                Full => vec![
+                    format!("GRANT ALL ON SCHEMA {on} TO {who}"),
+                    format!("GRANT ALL ON ALL TABLES IN SCHEMA {on} TO {who}"),
+                ],
+                Revoke => vec![
+                    format!("REVOKE ALL ON ALL TABLES IN SCHEMA {on} FROM {who}"),
+                    format!("REVOKE ALL ON SCHEMA {on} FROM {who}"),
+                ],
+                Drop => vec![format!("DROP ROLE {who}")],
+            }
+        }
+        Dialect::MsSql => {
+            let (who, on) = (q(user), format!("SCHEMA::{}", q(schema)));
+            let secret = d.literal(password);
+            match action {
+                Create => vec![
+                    format!("CREATE LOGIN {who} WITH PASSWORD = {secret}"),
+                    format!("CREATE USER {who} FOR LOGIN {who}"),
+                ],
+                Password => vec![format!("ALTER LOGIN {who} WITH PASSWORD = {secret}")],
+                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
+                Full => vec![format!("GRANT CONTROL ON {on} TO {who}")],
+                Revoke => vec![format!("REVOKE CONTROL ON {on} FROM {who} CASCADE")],
+                Drop => vec![format!("DROP USER {who}"), format!("DROP LOGIN {who}")],
+            }
+        }
+        Dialect::Oracle => {
+            // Sign-in reads an unquoted name in upper case, so a name typed in lower case is made upper case.
+            let user = if user.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_$#".contains(c)) {
+                user.to_ascii_uppercase()
+            } else {
+                user.to_owned()
+            };
+            // A password is written as a quoted name, which cannot hold a double quote.
+            let secret = format!("\"{}\"", password.replace('"', ""));
+            let who = q(&user);
+            let each = |verb: &str, way: &str| {
+                vec![format!(
+                    "BEGIN FOR t IN (SELECT table_name FROM all_tables WHERE owner = {}) LOOP \
+                     EXECUTE IMMEDIATE '{verb} ON {}.\"' || t.table_name || '\" {way} {}'; END LOOP; END;",
+                    d.literal(schema),
+                    q(schema).replace('\'', "''"),
+                    who.replace('\'', "''"),
+                )]
+            };
+            match action {
+                Create => {
+                    vec![format!("CREATE USER {who} IDENTIFIED BY {secret}"), format!("GRANT CREATE SESSION TO {who}")]
+                }
+                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {secret}")],
+                Read => each("GRANT SELECT", "TO"),
+                Full => each("GRANT ALL", "TO"),
+                Revoke => each("REVOKE ALL", "FROM"),
+                Drop => vec![format!("DROP USER {who} CASCADE")],
+            }
+        }
+        Dialect::ClickHouse | Dialect::Snowflake => {
+            let (who, on) = (q(user), format!("{}.*", q(schema)));
+            let secret = d.literal(password);
+            match action {
+                Create if d == Dialect::Snowflake => vec![format!("CREATE USER {who} PASSWORD = {secret}")],
+                Create => vec![format!("CREATE USER {who} IDENTIFIED BY {secret}")],
+                Password if d == Dialect::Snowflake => vec![format!("ALTER USER {who} SET PASSWORD = {secret}")],
+                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {secret}")],
+                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
+                Full => vec![format!("GRANT ALL ON {on} TO {who}")],
+                Revoke => vec![format!("REVOKE ALL ON {on} FROM {who}")],
+                Drop => vec![format!("DROP USER {who}")],
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Views a user may lack the privilege or setting for: say what is needed instead of the raw error.
 async fn fetch_view(driver: &dyn Driver, sql: &str, hint: &str) -> Result<DataSet> {
     fetch(driver, sql).await.map_err(|error| match error {

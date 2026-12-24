@@ -60,6 +60,8 @@ pub struct SnowflakeDriver {
     signer: Arc<Signer>,
     options: Arc<SnowflakeOptions>,
     read_only: bool,
+    /// Values of the statement's placeholders; set on the copy that runs it.
+    bindings: Option<Arc<Json>>,
 }
 
 fn key(path: &Path, account: &str, user: &str) -> Result<Key> {
@@ -76,6 +78,23 @@ fn key(path: &Path, account: &str, user: &str) -> Result<Key> {
     // The token names the account without its region.
     let account = account.split('.').next().unwrap_or_default().to_ascii_uppercase();
     Ok(Key { pair, account, user: user.to_ascii_uppercase(), fingerprint })
+}
+
+/// The `bindings` object of the SQL API: a type and the value as text for each `?`.
+fn bindings(params: &[Value]) -> Json {
+    let one = |value: &Value| {
+        let (kind, text) = match value {
+            Value::Null => ("TEXT", None),
+            Value::Bool(v) => ("BOOLEAN", Some(v.to_string())),
+            Value::Int(v) => ("FIXED", Some(v.to_string())),
+            Value::UInt(v) => ("FIXED", Some(v.to_string())),
+            Value::Float(v) => ("REAL", Some(v.to_string())),
+            Value::Bytes(v) => ("BINARY", Some(v.iter().map(|b| format!("{b:02x}")).collect())),
+            Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => ("TEXT", Some(v.clone())),
+        };
+        json!({ "type": kind, "value": text })
+    };
+    Json::Object(params.iter().enumerate().map(|(i, v)| ((i + 1).to_string(), one(v))).collect())
 }
 
 /// A key-pair token valid for an hour.
@@ -204,6 +223,7 @@ impl SnowflakeDriver {
             client: http::build(http::client(timeout))?,
             url: url.into(),
             signer: Arc::new(signer),
+            bindings: None,
             options: Arc::new(options),
             read_only,
         };
@@ -232,6 +252,9 @@ impl SnowflakeDriver {
     /// Submits without waiting, so that there is a handle to cancel.
     async fn submit(&self, sql: &str) -> Result<String> {
         let mut request = json!({ "statement": sql });
+        if let Some(bindings) = &self.bindings {
+            request["bindings"] = (**bindings).clone();
+        }
         for (name, value) in
             [("database", &self.options.database), ("warehouse", &self.options.warehouse), ("role", &self.options.role)]
         {
@@ -448,6 +471,12 @@ impl Driver for SnowflakeDriver {
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         http::execute(self, sql).await
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let mut bound = self.clone();
+        bound.bindings = Some(Arc::new(bindings(params)));
+        http::execute(&bound, sql).await
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

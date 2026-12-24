@@ -53,6 +53,8 @@ async fn server() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM project").await, 10);
     session.finish().await.unwrap();
 
+    common::bound_edits(&db).await;
+
     let read_only = OdbcDriver::connect(&connection, password.as_deref(), true, wait).await.unwrap();
     let refused = read_only.execute("DELETE FROM project").await;
     assert!(matches!(refused, Err(DbError::Permission(_))), "{refused:?}");

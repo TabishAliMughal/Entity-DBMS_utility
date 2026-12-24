@@ -1,5 +1,6 @@
 //! SQLite files and in-memory databases.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -121,13 +122,76 @@ pub(crate) async fn stats(db: &dyn Fetch, kind: StatKind) -> Result<DataSet> {
     }
 }
 
+/// One PRAGMA for every object of a kind at once, keyed by the object's name. Thousands of single
+/// queries took seconds.
+struct Pragma {
+    pragma: &'static str,
+    schema: String,
+    /// `None` when the batch failed, for example on one broken table; each object is then asked alone.
+    rows: Option<HashMap<String, Vec<Row>>>,
+}
+
+impl Pragma {
+    async fn read(db: &dyn Fetch, schema: &str, kind: &str, pragma: &'static str, columns: &str) -> Self {
+        let sql = format!(
+            "SELECT m.name, {columns} FROM {}.sqlite_schema m, pragma_{pragma}(m.name, {}) p WHERE m.type = '{kind}'",
+            D.quote(schema),
+            D.literal(schema),
+        );
+        let rows = db.fetch(&sql).await.ok().map(|set| {
+            let mut rows: HashMap<String, Vec<Row>> = HashMap::new();
+            for mut row in set.rows {
+                let name = text(&row, 0);
+                row.remove(0);
+                rows.entry(name).or_default().push(row);
+            }
+            rows
+        });
+        Self { pragma, schema: D.quote(schema), rows }
+    }
+
+    async fn of(&self, db: &dyn Fetch, name: &str) -> Result<Vec<Row>> {
+        match &self.rows {
+            Some(rows) => Ok(rows.get(name).cloned().unwrap_or_default()),
+            None => Ok(db.fetch(&format!("PRAGMA {}.{}({})", self.schema, self.pragma, D.quote(name))).await?.rows),
+        }
+    }
+}
+
+struct Pragmas {
+    columns: Pragma,
+    indexes: Pragma,
+    index_columns: Pragma,
+    keys: Pragma,
+}
+
 async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
     let mut out = Schema { name: schema.to_owned(), ..Default::default() };
     let q = D.quote(schema);
     let list = db.fetch(&format!("PRAGMA {q}.table_list")).await?;
-    let scripts = db.fetch(&format!("SELECT type, name, tbl_name, sql FROM {q}.sqlite_schema")).await?;
-    let script = |kind: &str, name: &str| {
-        scripts.rows.iter().find(|r| text(r, 0) == kind && text(r, 1) == name).and_then(|r| opt(r, 3))
+    let found = db.fetch(&format!("SELECT type, name, tbl_name, sql FROM {q}.sqlite_schema")).await?;
+    let mut scripts: HashMap<(String, String), String> = HashMap::new();
+    let mut triggers: HashMap<String, Vec<String>> = HashMap::new();
+    for row in &found.rows {
+        let Some(sql) = opt(row, 3) else { continue };
+        if text(row, 0) == "trigger" {
+            triggers.entry(text(row, 2)).or_default().push(sql.clone());
+        }
+        scripts.insert((text(row, 0), text(row, 1)), sql);
+    }
+    let script = |kind: &str, name: &str| scripts.get(&(kind.to_owned(), name.to_owned())).cloned();
+    let batch = async |kind, pragma, columns| Pragma::read(db, schema, kind, pragma, columns).await;
+    let batches = Pragmas {
+        columns: batch("table", "table_xinfo", r#"p.cid, p.name, p.type, p."notnull", p.dflt_value, p.pk, p.hidden"#)
+            .await,
+        indexes: batch("table", "index_list", r#"p.seq, p.name, p."unique", p.origin, p.partial"#).await,
+        index_columns: batch("index", "index_xinfo", r#"p.seqno, p.cid, p.name, p."desc", p.coll, p.key"#).await,
+        keys: batch(
+            "table",
+            "foreign_key_list",
+            r#"p.id, p.seq, p."table", p."from", p."to", p.on_update, p.on_delete"#,
+        )
+        .await,
     };
     let mut names: Vec<(String, String)> = list
         .rows
@@ -137,15 +201,15 @@ async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
         .collect();
     names.sort();
     for (name, kind) in names {
-        let info = db.fetch(&format!("PRAGMA {q}.table_xinfo({})", D.quote(&name))).await;
         if kind == "view" {
-            // A view over a dropped table still has to be listed.
+            // A view over a dropped table still has to be listed, so each is asked alone.
+            let info = db.fetch(&format!("PRAGMA {q}.table_xinfo({})", D.quote(&name))).await;
             let columns = info.map(|i| i.rows.iter().map(plain_column).collect()).unwrap_or_default();
             let definition = script("view", &name).unwrap_or_default();
             out.views.push(View { name, columns, definition, materialized: false });
             continue;
         }
-        let info = info?;
+        let info = batches.columns.of(db, &name).await?;
         let create = script("table", &name).unwrap_or_default();
         let mut extra = sqlite_ddl::table_extra(&create);
         let mut table = Table {
@@ -162,7 +226,7 @@ async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
         }
         let mut key: Vec<(u64, String)> = Vec::new();
         // Hidden column 1 belongs to virtual tables.
-        for row in info.rows.iter().filter(|r| text(r, 6) != "1") {
+        for row in info.iter().filter(|r| text(r, 6) != "1") {
             let mut column = plain_column(row);
             if let Some(position) = number(row, 5).filter(|&p| p > 0) {
                 key.push((position, column.name.clone()));
@@ -176,14 +240,9 @@ async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
         }
         key.sort();
         table.primary_key = key.into_iter().map(|(_, name)| name).collect();
-        read_indexes(db, &q, &mut table, &script).await?;
-        read_foreign_keys(db, &q, &mut table, &extra.foreign_key_names).await?;
-        table.triggers = scripts
-            .rows
-            .iter()
-            .filter(|r| text(r, 0) == "trigger" && text(r, 2) == name)
-            .filter_map(|r| opt(r, 3))
-            .collect();
+        read_indexes(db, &batches, &mut table, &script).await?;
+        read_foreign_keys(db, &batches, &mut table, &extra.foreign_key_names).await?;
+        table.triggers = triggers.remove(&name).unwrap_or_default();
         out.tables.push(table);
     }
     Ok(out)
@@ -191,19 +250,19 @@ async fn tables_of(db: &dyn Fetch, schema: &str) -> Result<Schema> {
 
 async fn read_indexes(
     db: &dyn Fetch,
-    schema: &str,
+    batches: &Pragmas,
     table: &mut Table,
     script: &(dyn Fn(&str, &str) -> Option<String> + Sync),
 ) -> Result<()> {
-    let list = db.fetch(&format!("PRAGMA {schema}.index_list({})", D.quote(&table.name))).await?;
+    let list = batches.indexes.of(db, &table.name).await?;
     // seq, name, unique, origin, partial
-    for row in list.rows.iter().filter(|r| text(r, 3) != "pk") {
+    for row in list.iter().filter(|r| text(r, 3) != "pk") {
         let name = text(row, 1);
-        let columns = db.fetch(&format!("PRAGMA {schema}.index_xinfo({})", D.quote(&name))).await?;
+        let columns = batches.index_columns.of(db, &name).await?;
         let mut index = Index { name: name.clone(), unique: flag(row, 2), ..Default::default() };
         let mut expression = false;
         // seqno, cid, name, desc, coll, key
-        for part in columns.rows.iter().filter(|r| flag(r, 5)) {
+        for part in columns.iter().filter(|r| flag(r, 5)) {
             let Some(column) = opt(part, 2) else {
                 expression = true;
                 continue;
@@ -227,13 +286,12 @@ async fn read_indexes(
 
 async fn read_foreign_keys(
     db: &dyn Fetch,
-    schema: &str,
+    batches: &Pragmas,
     table: &mut Table,
     names: &[(Vec<String>, String)],
 ) -> Result<()> {
-    let list = db.fetch(&format!("PRAGMA {schema}.foreign_key_list({})", D.quote(&table.name))).await?;
     // id, seq, table, from, to, on_update, on_delete
-    let mut rows = list.rows;
+    let mut rows = batches.keys.of(db, &table.name).await?;
     rows.sort_by_key(|r| (number(r, 0), number(r, 1)));
     for group in rows.chunk_by(|a, b| a[0] == b[0]) {
         let columns: Vec<String> = group.iter().map(|r| text(r, 3)).collect();
@@ -241,9 +299,9 @@ async fn read_foreign_keys(
         let mut ref_columns: Vec<String> = group.iter().filter_map(|r| opt(r, 4)).collect();
         if ref_columns.is_empty() {
             // `REFERENCES t` without columns means the primary key of t.
-            let info = db.fetch(&format!("PRAGMA {schema}.table_xinfo({})", D.quote(&ref_table))).await?;
+            let info = batches.columns.of(db, &ref_table).await?;
             let mut key: Vec<(u64, String)> =
-                info.rows.iter().filter_map(|r| Some((number(r, 5).filter(|&p| p > 0)?, text(r, 1)))).collect();
+                info.iter().filter_map(|r| Some((number(r, 5).filter(|&p| p > 0)?, text(r, 1)))).collect();
             key.sort();
             ref_columns = key.into_iter().map(|(_, name)| name).collect();
         }
@@ -451,6 +509,26 @@ impl Driver for SqliteDriver {
             outcome
         });
         task.await.map_err(|e| DbError::Other(e.to_string()))?
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
+        for value in params {
+            query = match value {
+                Value::Null => query.bind(None::<String>),
+                Value::Bool(v) => query.bind(*v),
+                Value::Int(v) => query.bind(*v),
+                Value::UInt(v) => match i64::try_from(*v) {
+                    Ok(v) => query.bind(v),
+                    Err(_) => query.bind(v.to_string()),
+                },
+                Value::Float(v) => query.bind(*v),
+                Value::Bytes(v) => query.bind(v.clone()),
+                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
+            };
+        }
+        let done = query.execute(&mut *self.conn().await?).await.map_err(map_err)?;
+        Ok(ExecResult { rows_affected: done.rows_affected() })
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

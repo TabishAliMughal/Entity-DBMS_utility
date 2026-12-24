@@ -115,7 +115,16 @@ impl Inner {
     fn open(&self) -> Result<Connection> {
         load_client()?;
         let o = &self.options;
-        Connection::connect(&o.user, &o.password, o.connect_string()?).map_err(map_err)
+        let conn = Connection::connect(&o.user, &o.password, o.connect_string()?).map_err(map_err)?;
+        // Dates and numbers bound as text are read as the app prints them, whatever the locale.
+        conn.execute(
+            "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
+             NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' \
+             NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' NLS_NUMERIC_CHARACTERS = '. '",
+            &[],
+        )
+        .map_err(map_err)?;
+        Ok(conn)
     }
 
     fn take(&self) -> Result<Connection> {
@@ -420,7 +429,10 @@ fn read_catalog(conn: &Connection, scope: &Scope) -> Result<Catalog> {
                 }),
                 // NOT NULL shows up as a check with a generated name.
                 "C" if !(text(first, 9) == "GENERATED NAME" && text(first, 8).ends_with("IS NOT NULL")) => {
-                    table.checks.extend(opt(first, 8));
+                    if let Some(check) = opt(first, 8) {
+                        table.checks.push(check);
+                        table.check_names.push(constraint);
+                    }
                 }
                 _ => {}
             }
@@ -632,6 +644,33 @@ impl Driver for OracleDriver {
                 }
                 true
             })?;
+            conn.commit().map_err(map_err)?;
+            Ok(ExecResult { rows_affected })
+        })
+        .await
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        self.inner.check_read_only(sql)?;
+        let (sql, params) = (sql.to_owned(), params.to_vec());
+        self.with(move |conn| {
+            let owned: Vec<Box<dyn ::oracle::sql_type::ToSql>> = params
+                .iter()
+                .map(|value| -> Box<dyn ::oracle::sql_type::ToSql> {
+                    match value {
+                        Value::Null => Box::new(None::<String>),
+                        Value::Bool(v) => Box::new(i64::from(*v)),
+                        Value::Int(v) => Box::new(*v),
+                        Value::UInt(v) => Box::new(*v),
+                        Value::Float(v) => Box::new(*v),
+                        Value::Bytes(v) => Box::new(v.clone()),
+                        Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => Box::new(v.clone()),
+                    }
+                })
+                .collect();
+            let borrowed: Vec<&dyn ::oracle::sql_type::ToSql> = owned.iter().map(AsRef::as_ref).collect();
+            let statement = conn.execute(&sql, &borrowed).map_err(map_err)?;
+            let rows_affected = statement.row_count().map_err(map_err)?;
             conn.commit().map_err(map_err)?;
             Ok(ExecResult { rows_affected })
         })

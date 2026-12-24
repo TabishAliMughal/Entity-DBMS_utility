@@ -1,16 +1,19 @@
 //! Administration of a server: users and privileges, variables, processes, logs and maintenance.
 //! File engines get their settings (PRAGMA) and maintenance only.
 
+use std::path::PathBuf;
+
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Editor, EditorState, Input};
 use gpui_kit::component::table::TableEvent;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use sqv_core::Driver;
 use sqv_core::transfer::plain;
 use sqv_core::{DataSet, Dialect, Engine, Result, StatKind};
-use sqv_drivers::admin::maintenance;
+use sqv_drivers::admin::{UserAction, maintenance, user_sql};
 
+use crate::config_file;
 use crate::tool::{self, Ctx, ToolEvent, button, fetch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,114 +24,7 @@ enum Section {
     Server,
     Logs,
     Maintenance,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserAction {
-    Create,
-    Password,
-    Read,
-    Full,
-    Revoke,
-    Drop,
-}
-
-/// The statements for one change to a user. `user` is `name` or, on MySQL, `name@host`.
-pub fn user_sql(engine: Engine, action: UserAction, user: &str, password: &str, schema: &str) -> Vec<String> {
-    use UserAction::*;
-    let d = engine.dialect();
-    let q = |name: &str| d.quote(name);
-    match d {
-        Dialect::MySql => {
-            let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
-            let who = format!("{}@{}", d.literal(name), d.literal(host));
-            let on = format!("{}.*", q(schema));
-            match action {
-                Create => vec![format!("CREATE USER {who} IDENTIFIED BY {}", d.literal(password))],
-                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {}", d.literal(password))],
-                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
-                Full => vec![format!("GRANT ALL PRIVILEGES ON {on} TO {who}")],
-                Revoke => vec![format!("REVOKE ALL PRIVILEGES ON {on} FROM {who}")],
-                Drop => vec![format!("DROP USER {who}")],
-            }
-        }
-        Dialect::Postgres | Dialect::Redshift => {
-            let (who, on) = (q(user), q(schema));
-            let secret = d.literal(password);
-            match action {
-                Create if d == Dialect::Redshift => vec![format!("CREATE USER {who} PASSWORD {secret}")],
-                Create => vec![format!("CREATE ROLE {who} LOGIN PASSWORD {secret}")],
-                Password => vec![format!("ALTER USER {who} PASSWORD {secret}")],
-                Read => vec![
-                    format!("GRANT USAGE ON SCHEMA {on} TO {who}"),
-                    format!("GRANT SELECT ON ALL TABLES IN SCHEMA {on} TO {who}"),
-                ],
-                Full => vec![
-                    format!("GRANT ALL ON SCHEMA {on} TO {who}"),
-                    format!("GRANT ALL ON ALL TABLES IN SCHEMA {on} TO {who}"),
-                ],
-                Revoke => vec![
-                    format!("REVOKE ALL ON ALL TABLES IN SCHEMA {on} FROM {who}"),
-                    format!("REVOKE ALL ON SCHEMA {on} FROM {who}"),
-                ],
-                Drop => vec![format!("DROP ROLE {who}")],
-            }
-        }
-        Dialect::MsSql => {
-            let (who, on) = (q(user), format!("SCHEMA::{}", q(schema)));
-            let secret = d.literal(password);
-            match action {
-                Create => vec![
-                    format!("CREATE LOGIN {who} WITH PASSWORD = {secret}"),
-                    format!("CREATE USER {who} FOR LOGIN {who}"),
-                ],
-                Password => vec![format!("ALTER LOGIN {who} WITH PASSWORD = {secret}")],
-                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
-                Full => vec![format!("GRANT CONTROL ON {on} TO {who}")],
-                Revoke => vec![format!("REVOKE CONTROL ON {on} FROM {who} CASCADE")],
-                Drop => vec![format!("DROP USER {who}"), format!("DROP LOGIN {who}")],
-            }
-        }
-        Dialect::Oracle => {
-            // A password is written as a quoted name, which cannot hold a double quote.
-            let secret = format!("\"{}\"", password.replace('"', ""));
-            let who = q(user);
-            let each = |verb: &str, way: &str| {
-                vec![format!(
-                    "BEGIN FOR t IN (SELECT table_name FROM all_tables WHERE owner = {}) LOOP \
-                     EXECUTE IMMEDIATE '{verb} ON {}.\"' || t.table_name || '\" {way} {}'; END LOOP; END;",
-                    d.literal(schema),
-                    q(schema).replace('\'', "''"),
-                    who.replace('\'', "''"),
-                )]
-            };
-            match action {
-                Create => {
-                    vec![format!("CREATE USER {who} IDENTIFIED BY {secret}"), format!("GRANT CREATE SESSION TO {who}")]
-                }
-                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {secret}")],
-                Read => each("GRANT SELECT", "TO"),
-                Full => each("GRANT ALL", "TO"),
-                Revoke => each("REVOKE ALL", "FROM"),
-                Drop => vec![format!("DROP USER {who} CASCADE")],
-            }
-        }
-        Dialect::ClickHouse | Dialect::Snowflake => {
-            let (who, on) = (q(user), format!("{}.*", q(schema)));
-            let secret = d.literal(password);
-            match action {
-                Create if d == Dialect::Snowflake => vec![format!("CREATE USER {who} PASSWORD = {secret}")],
-                Create => vec![format!("CREATE USER {who} IDENTIFIED BY {secret}")],
-                Password if d == Dialect::Snowflake => vec![format!("ALTER USER {who} SET PASSWORD = {secret}")],
-                Password => vec![format!("ALTER USER {who} IDENTIFIED BY {secret}")],
-                Read => vec![format!("GRANT SELECT ON {on} TO {who}")],
-                Full => vec![format!("GRANT ALL ON {on} TO {who}")],
-                Revoke => vec![format!("REVOKE ALL ON {on} FROM {who}")],
-                Drop => vec![format!("DROP USER {who}")],
-            }
-        }
-        _ => Vec::new(),
-    }
+    Config,
 }
 
 /// The statement that changes a server variable.
@@ -231,6 +127,12 @@ pub struct AdminTab {
     /// Statements waiting for Apply, with what is shown of them.
     pending: Vec<String>,
     shown: String,
+    config_path: Entity<gpui_kit::component::input::InputState>,
+    config: Entity<EditorState>,
+    /// The path the server reported, for the box to take at the next frame.
+    found: Option<String>,
+    /// The file in the editor and whether it ends lines with `\r\n`.
+    opened: Option<(PathBuf, bool)>,
     message: String,
     failed: bool,
     _events: Vec<Subscription>,
@@ -262,6 +164,10 @@ impl AdminTab {
             target: tool::input(window, cx, "Schema or table", &schema),
             pending: Vec::new(),
             shown: String::new(),
+            config_path: tool::input(window, cx, "Path of my.ini or postgresql.conf", ""),
+            config: cx.new(|cx| EditorState::new(window, cx).searchable(true)),
+            opened: None,
+            found: None,
             message: String::new(),
             failed: false,
             ctx,
@@ -323,7 +229,10 @@ impl AdminTab {
         let (connection, section, dialect) = (self.ctx.connection.clone(), self.section, self.ctx.dialect);
         tool::show(&self.grid, &DataSet::default(), cx);
         tool::show(&self.detail, &DataSet::default(), cx);
-        if section == Section::Maintenance {
+        if section == Section::Config {
+            self.find_config(cx);
+        }
+        if matches!(section, Section::Maintenance | Section::Config) {
             cx.notify();
             return;
         }
@@ -358,6 +267,67 @@ impl AdminTab {
             }
         });
         cx.notify();
+    }
+
+    /// Asks the server where its settings file is.
+    fn find_config(&mut self, cx: &mut Context<Self>) {
+        if !self.ctx.local || !tool::text(&self.config_path, cx).is_empty() {
+            return;
+        }
+        let (connection, dialect) = (self.ctx.connection.clone(), self.ctx.dialect);
+        let work = async move {
+            let sql = if dialect == Dialect::Postgres { "SHOW config_file" } else { "SELECT @@datadir" };
+            let found = fetch(connection.driver.as_ref(), sql).await?;
+            let text = found.rows.first().and_then(|r| r.first()).and_then(plain).unwrap_or_default();
+            if dialect == Dialect::Postgres {
+                return Ok(PathBuf::from(text));
+            }
+            // The Windows installer puts my.ini beside the data folder.
+            let data = PathBuf::from(text);
+            let places = [data.parent().map(|p| p.join("my.ini")), Some(data.join("my.ini"))];
+            Ok(places.into_iter().flatten().find(|p| p.is_file()).unwrap_or_default())
+        };
+        tool::run(cx, work, |this, result, _| match result {
+            Ok(path) => this.found = Some(path.display().to_string()),
+            Err(e) => this.report(Err(e), ""),
+        });
+    }
+
+    fn read_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = PathBuf::from(tool::text(&self.config_path, cx));
+        match config_file::load(&path) {
+            Ok((text, windows)) => {
+                self.config.update(cx, |editor, cx| editor.set_value(text, window, cx));
+                (self.message, self.failed) = (format!("Opened {}", path.display()), false);
+                self.opened = Some((path, windows));
+            }
+            Err(e) => (self.message, self.failed) = (format!("{}: {e}", path.display()), true),
+        }
+        cx.notify();
+    }
+
+    fn write_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, windows)) = self.opened.clone() else { return };
+        let detail = format!("{}\nThe present file is copied to a .bak beside it first.", path.display());
+        let answer =
+            window.prompt(PromptLevel::Warning, "Save the settings file?", Some(&detail), &["Save", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let text = this.config.read(cx).value().to_string();
+                (this.message, this.failed) = match config_file::save(&path, &text, windows) {
+                    Ok(backup) => {
+                        (format!("Saved. Restart the server to apply it. The old file is {}", backup.display()), false)
+                    }
+                    // Files under Program Files and ProgramData need the app run as administrator.
+                    Err(e) => (format!("{}: {e}", path.display()), true),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn propose_user(&mut self, action: UserAction, cx: &mut Context<Self>) {
@@ -436,7 +406,10 @@ impl AdminTab {
 }
 
 impl Render for AdminTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.found.take() {
+            self.config_path.update(cx, |input, cx| input.set_value(path, window, cx));
+        }
         let users = self.ctx.driver().capabilities().has_users;
         let mut sections = Vec::new();
         if users {
@@ -453,6 +426,9 @@ impl Render for AdminTab {
             sections.push((Section::Logs, "Logs"));
         }
         sections.push((Section::Maintenance, "Maintenance"));
+        if self.ctx.local && matches!(self.ctx.dialect, Dialect::MySql | Dialect::Postgres) {
+            sections.push((Section::Config, "Config file"));
+        }
         let section = self.section;
         let tabs = tool::bar(cx)
             .children(sections.into_iter().enumerate().map(|(i, (which, name))| {
@@ -512,6 +488,19 @@ impl Render for AdminTab {
                     }),
                 ))
             }
+            Section::Config => Some(
+                tool::bar(cx)
+                    .child(field(&self.config_path, 460.))
+                    .child(
+                        button("open-config", "Open")
+                            .on_click(cx.listener(|this, _, window, cx| this.read_config(window, cx))),
+                    )
+                    .child(
+                        button("save-config", "Save")
+                            .disabled(self.opened.is_none() || self.ctx.read_only)
+                            .on_click(cx.listener(|this, _, window, cx| this.write_config(window, cx))),
+                    ),
+            ),
             _ => None,
         };
         let proposal = (!self.pending.is_empty()).then(|| {
@@ -535,6 +524,8 @@ impl Render for AdminTab {
         });
         let body = if section == Section::Maintenance {
             div().flex_1().p_3().text_sm().child("Name a table, pick an action, read the statement and apply it.")
+        } else if section == Section::Config {
+            div().flex_1().min_h_0().child(Editor::new(&self.config).h(relative(1.)).appearance(false))
         } else if section == Section::Users {
             div()
                 .flex_1()

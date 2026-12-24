@@ -20,7 +20,13 @@ pub fn render(d: Dialect, change: &SchemaChange) -> Result<Vec<String>> {
                 && actions.iter().any(|a| {
                     matches!(
                         a,
-                        DropColumn(_) | AlterColumn(_) | SetPrimaryKey(_) | AddForeignKey(_) | DropForeignKey(_)
+                        DropColumn(_)
+                            | AlterColumn(_)
+                            | SetPrimaryKey(_)
+                            | AddForeignKey(_)
+                            | DropForeignKey(_)
+                            | AddCheck(_)
+                            | DropCheck(_)
                     )
                 });
             // DuckDB refuses these while the table has an index.
@@ -291,6 +297,9 @@ fn create_table(d: Dialect, t: &Table) -> Result<Vec<String>> {
                 if t.primary_key.is_empty() { "tuple()".into() } else { format!("({})", list(d, &t.primary_key)) };
             let engine = t.engine.as_deref().unwrap_or("MergeTree");
             sql.push_str(&format!("\nENGINE = {engine}\nORDER BY {order}"));
+            if let Some(options) = &t.options {
+                sql.push_str(&format!("\n{options}"));
+            }
             if let Some(comment) = &t.comment {
                 sql.push_str(&format!("\nCOMMENT {}", d.literal(comment)));
             }
@@ -300,12 +309,13 @@ fn create_table(d: Dialect, t: &Table) -> Result<Vec<String>> {
                 sql.push_str(&format!(" COMMENT = {}", d.literal(comment)));
             }
         }
-        Sqlite => {
-            if let Some(options) = &t.options {
-                sql.push_str(&format!(" {options}"));
-            }
-        }
         _ => {}
+    }
+    // Typed by the user and shown in the preview, like types and defaults.
+    if d != ClickHouse
+        && let Some(options) = &t.options
+    {
+        sql.push_str(&format!(" {options}"));
     }
 
     let mut statements = vec![sql];
@@ -496,6 +506,21 @@ fn alter_table(d: Dialect, t: &Table, actions: &[TableAction]) -> Result<Vec<Str
                 _ => format!("ALTER TABLE {table} DROP CONSTRAINT {}", d.quote(name)),
             }),
             TableAction::RenameTable(new) => rename = Some(new),
+            TableAction::AddCheck(check) => {
+                if matches!(d, Redshift | DuckDb | ClickHouse | Snowflake) {
+                    return unsupported(d, "adding a check constraint to an existing table");
+                }
+                out.push(format!("ALTER TABLE {table} ADD CHECK ({check})"));
+            }
+            TableAction::DropCheck(check) => {
+                let name = t.checks.iter().position(|c| c == check).and_then(|i| t.check_names.get(i));
+                match name {
+                    Some(name) if !matches!(d, DuckDb | ClickHouse) => {
+                        out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", d.quote(name)));
+                    }
+                    _ => return unsupported(d, "dropping this check constraint"),
+                }
+            }
         }
     }
     if let Some(new) = rename {
@@ -571,6 +596,8 @@ fn apply(old: &Table, actions: &[TableAction]) -> Result<Applied> {
             TableAction::AddForeignKey(fk) => new.foreign_keys.push(fk.clone()),
             TableAction::DropForeignKey(name) => new.foreign_keys.retain(|f| &f.name != name),
             TableAction::RenameTable(name) => rename = Some(name.clone()),
+            TableAction::AddCheck(check) => new.checks.push(check.clone()),
+            TableAction::DropCheck(check) => new.checks.retain(|c| c != check),
         }
     }
     Ok(Applied { table: new, copied, rename })

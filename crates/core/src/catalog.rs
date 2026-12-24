@@ -26,12 +26,14 @@ pub struct Table {
     pub foreign_keys: Vec<ForeignKey>,
     /// CHECK expressions.
     pub checks: Vec<String>,
+    /// Constraint names in the order of `checks`, where the catalog gives them.
+    pub check_names: Vec<String>,
     /// `CREATE TRIGGER` scripts, needed to rebuild a SQLite table.
     pub triggers: Vec<String>,
     pub comment: Option<String>,
     /// MySQL storage engine or ClickHouse table engine.
     pub engine: Option<String>,
-    /// SQLite table options such as `WITHOUT ROWID`.
+    /// Clauses after the column list: SQLite's `WITHOUT ROWID`, partitioning, tablespace.
     pub options: Option<String>,
     /// Parts of the definition this model cannot express; engines that rebuild a table refuse if any.
     pub rebuild_blockers: Vec<String>,

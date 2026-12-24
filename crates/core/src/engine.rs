@@ -217,6 +217,27 @@ impl Dialect {
         }
     }
 
+    /// The placeholder of the `n`th bound value, counting from 1. ClickHouse names the value's type.
+    pub fn placeholder(self, n: usize, value: &crate::Value) -> String {
+        use crate::Value as V;
+        match self {
+            Dialect::Postgres | Dialect::Redshift => format!("${n}"),
+            Dialect::MsSql => format!("@P{n}"),
+            Dialect::Oracle => format!(":{n}"),
+            Dialect::ClickHouse => {
+                let kind = match value {
+                    V::Bool(_) => "Bool",
+                    V::Int(_) => "Int64",
+                    V::UInt(_) => "UInt64",
+                    V::Float(_) => "Float64",
+                    _ => "String",
+                };
+                format!("{{p{n}:{kind}}}")
+            }
+            _ => "?".into(),
+        }
+    }
+
     pub fn qualify(self, schema: Option<&str>, name: &str) -> String {
         match schema {
             Some(schema) => format!("{}.{}", self.quote(schema), self.quote(name)),

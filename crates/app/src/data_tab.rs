@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::edit::{self, Cell};
+use sqv_core::edit::{self, Cell, Statement};
 use sqv_core::transfer::plain;
 use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 
@@ -349,13 +349,14 @@ impl DataTab {
         .detach_and_log_err(cx);
     }
 
-    fn statements(&self) -> Vec<(Target, String)> {
+    fn statements(&self) -> Vec<(Target, Statement)> {
         let d = self.ctx.dialect;
         let mut key = key_columns(&self.table);
         if key.is_empty() {
             key = self.names.clone();
         }
         let name = self.name();
+        let columns = &self.table.columns;
         let key_of = |row: usize| -> Vec<(&str, &Value)> {
             self.names
                 .iter()
@@ -366,7 +367,7 @@ impl DataTab {
         };
         let mut out = Vec::new();
         for &row in &self.deleted {
-            out.push((Target::Delete(row), edit::delete(d, &name, &key_of(row))));
+            out.push((Target::Delete(row), edit::delete(d, &name, columns, &key_of(row))));
         }
         let rows: BTreeSet<usize> = self.edits.keys().map(|k| k.0).filter(|r| !self.deleted.contains(r)).collect();
         for row in rows {
@@ -375,11 +376,11 @@ impl DataTab {
                 .range((row, 0)..(row + 1, 0))
                 .filter_map(|(&(_, c), v)| Some((self.names.get(c)?.as_str(), v)))
                 .collect();
-            out.push((Target::Update(row), edit::update(d, &name, &set, &key_of(row))));
+            out.push((Target::Update(row), edit::update(d, &name, columns, &set, &key_of(row))));
         }
         for (i, row) in self.added.iter().enumerate() {
             let cells: Vec<(&str, &Cell)> = self.names.iter().map(String::as_str).zip(row).collect();
-            out.push((Target::Insert(i), edit::insert(d, &name, &cells)));
+            out.push((Target::Insert(i), edit::insert(d, &name, columns, &cells)));
         }
         out
     }
@@ -401,12 +402,15 @@ impl DataTab {
                 let mut done = Vec::new();
                 let mut error = None;
                 for (target, statement) in statements {
-                    let outcome = connection.driver.execute(&statement).await.and_then(|r| match target {
-                        Target::Update(_) | Target::Delete(_) if r.rows_affected == 0 => {
-                            Err(DbError::Other("no row matched; it was changed or removed meanwhile".into()))
-                        }
-                        _ => Ok(()),
-                    });
+                    let outcome =
+                        connection.driver.execute_bound(&statement.sql, &statement.params).await.and_then(|r| {
+                            match target {
+                                Target::Update(_) | Target::Delete(_) if r.rows_affected == 0 => {
+                                    Err(DbError::Other("no row matched; it was changed or removed meanwhile".into()))
+                                }
+                                _ => Ok(()),
+                            }
+                        });
                     match outcome {
                         Ok(()) => done.push(target),
                         Err(e) => {
@@ -639,7 +643,8 @@ impl Render for DataTab {
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
             )
             .child(button("sql", "Show SQL").disabled(!pending).on_click(cx.listener(|this, _, _, cx| {
-                let statements: Vec<String> = this.statements().into_iter().map(|(_, s)| s).collect();
+                let d = this.ctx.dialect;
+                let statements: Vec<String> = this.statements().iter().map(|(_, s)| s.script(d)).collect();
                 cx.emit(ToolEvent::Sql(tool::script(&statements)));
             })))
             .child(

@@ -157,3 +157,13 @@ async fn files_read_only_and_data_files_as_tables() {
         assert_eq!(count(&db, &sql).await, 2);
     }
 }
+
+#[tokio::test]
+async fn edits_bind_their_values() {
+    common::bound_edits(&open(Path::new(":memory:")).await).await;
+}
+
+#[tokio::test]
+async fn the_designer_creates_reopens_and_alters() {
+    common::designer(&open(Path::new(":memory:")).await, None).await;
+}

@@ -173,6 +173,8 @@ pub trait Driver: Send + Sync {
     async fn catalog(&self, scope: &Scope) -> Result<Catalog>;
     async fn query(&self, sql: &str, opts: QueryOpts) -> Result<QueryResult>;
     async fn execute(&self, sql: &str) -> Result<ExecResult>;
+    /// Runs one statement with `params` bound, in order, to its `Dialect::placeholder`s.
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult>;
     async fn session(&self) -> Result<Box<dyn Session>> {
         Err(crate::DbError::Unsupported("scripts on this engine".into()))
     }

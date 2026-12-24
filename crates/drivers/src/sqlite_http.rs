@@ -34,6 +34,8 @@ pub struct SqliteHttpDriver {
     token: Option<Arc<str>>,
     stream: Option<Arc<Mutex<Stream>>>,
     read_only: bool,
+    /// Values of the statement's placeholders; set on the copy that runs it.
+    args: Arc<[Value]>,
 }
 
 struct Answer {
@@ -64,6 +66,27 @@ fn hrana_value(cell: &Json) -> Value {
             Value::Bytes(STANDARD_NO_PAD.decode(data).unwrap_or_default())
         }
         _ => Value::Null,
+    }
+}
+
+fn hrana_argument(value: &Value) -> Json {
+    match value {
+        Value::Null => json!({ "type": "null" }),
+        Value::Bool(v) => json!({ "type": "integer", "value": u8::from(*v).to_string() }),
+        Value::Int(v) => json!({ "type": "integer", "value": v.to_string() }),
+        Value::Float(v) if v.is_finite() => json!({ "type": "float", "value": v }),
+        Value::Bytes(v) => json!({ "type": "blob", "base64": STANDARD_NO_PAD.encode(v) }),
+        other => json!({ "type": "text", "value": sqv_core::transfer::plain(other) }),
+    }
+}
+
+/// D1 takes its parameters as strings and converts them by the column.
+fn d1_argument(value: &Value) -> Result<Json> {
+    match value {
+        Value::Null => Ok(Json::Null),
+        Value::Bool(v) => Ok(json!(u8::from(*v).to_string())),
+        Value::Bytes(_) => Err(DbError::Unsupported("binding binary values on D1".into())),
+        other => Ok(json!(sqv_core::transfer::plain(other))),
     }
 }
 
@@ -150,7 +173,9 @@ impl SqliteHttpDriver {
         timeout: Duration,
     ) -> Result<Self> {
         let client = http::build(http::client(timeout))?;
-        let driver = Self { client, engine, url: url.into(), token: token.map(Into::into), stream: None, read_only };
+        let args = Arc::default();
+        let driver =
+            Self { client, engine, url: url.into(), token: token.map(Into::into), stream: None, read_only, args };
         tokio::time::timeout(timeout, driver.fetch("SELECT 1"))
             .await
             .map_err(|_| DbError::Timeout(format!("no answer within {} s", timeout.as_secs())))??;
@@ -178,7 +203,8 @@ impl SqliteHttpDriver {
 
     async fn answer(&self, sql: &str) -> Result<Answer> {
         if self.engine == Engine::D1 {
-            let body = self.post(&self.url, &json!({ "sql": sql })).await?;
+            let params = self.args.iter().map(d1_argument).collect::<Result<Vec<_>>>()?;
+            let body = self.post(&self.url, &json!({ "sql": sql, "params": params })).await?;
             if body["success"] != true {
                 return Err(statement_error(body["errors"][0]["message"].as_str().unwrap_or("failed").to_owned()));
             }
@@ -187,7 +213,9 @@ impl SqliteHttpDriver {
                 .and_then(|r| r.last())
                 .map_or_else(|| Answer { columns: Vec::new(), rows: Vec::new(), affected: 0 }, d1_answer));
         }
-        let execute = json!({ "type": "execute", "stmt": { "sql": sql, "want_rows": true } });
+        let execute = json!({ "type": "execute", "stmt": {
+            "sql": sql, "want_rows": true, "args": self.args.iter().map(hrana_argument).collect::<Vec<_>>()
+        } });
         let mut stream = match &self.stream {
             Some(stream) => Some(stream.lock().await),
             None => None,
@@ -288,6 +316,12 @@ impl Driver for SqliteHttpDriver {
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         http::execute(self, sql).await
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let mut bound = self.clone();
+        bound.args = params.into();
+        http::execute(&bound, sql).await
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

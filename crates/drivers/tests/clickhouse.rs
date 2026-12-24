@@ -10,6 +10,8 @@ use sqv_core::conformance::{Sample, run};
 use sqv_core::*;
 use sqv_drivers::{ClickHouseDriver, ClickHouseOptions};
 
+const D: Dialect = Dialect::ClickHouse;
+
 #[tokio::test]
 async fn server() {
     let Ok(target) = std::env::var("SQV_CLICKHOUSE") else {
@@ -76,6 +78,24 @@ async fn server() {
     let got = batches(&mut *session, "SELECT a FROM scratch ORDER BY a").await;
     assert!(matches!(&got[..], [Batch::Columns(_), Batch::Rows(a), Batch::Rows(b)] if a.len() == 2 && b.len() == 1));
     session.finish().await.unwrap();
+
+    db.execute("DROP TABLE IF EXISTS sqv_bound").await.unwrap();
+    db.execute("CREATE TABLE sqv_bound (a Int64, b Nullable(String)) ENGINE = MergeTree ORDER BY a").await.unwrap();
+    let hostile = "O'Brien \\ \t\n\"x\"; DROP TABLE sqv_bound; -- é";
+    let values = [Value::Int(1), Value::Text(hostile.into())];
+    let holders: Vec<String> = (0..2).map(|i| D.placeholder(i + 1, &values[i])).collect();
+    db.execute_bound(&format!("INSERT INTO sqv_bound VALUES ({})", holders.join(", ")), &values).await.unwrap();
+    assert_eq!(all(&db, "SELECT b FROM sqv_bound").await[0][0], Value::Text(hostile.into()));
+    db.execute("DROP TABLE sqv_bound").await.unwrap();
+
+    common::designer(&db, Some("sqv_sample")).await;
+    let base = options.clone();
+    common::user_sign_in(&db, "sqv_sample", "sqv_sample.department", async |user, password| {
+        let options = ClickHouseOptions { user: user.into(), password: Some(password.into()), ..base.clone() };
+        let driver = ClickHouseDriver::connect(options, wait).await?;
+        Ok(Box::new(driver) as Box<dyn Driver>)
+    })
+    .await;
 
     let opts = QueryOpts::default();
     let token = opts.cancel.clone();

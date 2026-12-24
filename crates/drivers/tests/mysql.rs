@@ -98,6 +98,16 @@ async fn server() {
     assert!(matches!(outcome, Err(DbError::Cancelled)), "{outcome:?}");
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
 
+    common::bound_edits(&db).await;
+    common::designer(&db, Some("sqv_sample")).await;
+    let base = options.clone();
+    common::user_sign_in(&db, "sqv_sample", "sqv_sample.department", async |user, password| {
+        let options = base.clone().username(user).password(password);
+        let driver = MySqlDriver::connect(options, "127.0.0.1", wait, false).await?;
+        Ok(Box::new(driver) as Box<dyn Driver>)
+    })
+    .await;
+
     let read_only = MySqlDriver::connect(options, "127.0.0.1", wait, true).await;
     if tidb {
         assert!(matches!(read_only.err(), Some(DbError::Unsupported(_))), "TiDB cannot enforce it");

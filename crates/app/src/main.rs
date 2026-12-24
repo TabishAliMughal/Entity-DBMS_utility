@@ -3,6 +3,7 @@
 mod admin_tab;
 mod charts;
 mod complete;
+mod config_file;
 mod connection;
 mod data;
 mod data_tab;

@@ -43,6 +43,9 @@ pub enum TableAction {
     DropIndex(String),
     AddForeignKey(ForeignKey),
     DropForeignKey(String),
+    AddCheck(String),
+    /// The expression of the check to drop.
+    DropCheck(String),
     /// Applied after every other action.
     RenameTable(String),
 }

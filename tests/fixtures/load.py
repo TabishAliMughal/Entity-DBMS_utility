@@ -22,7 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DOCKER = HERE.parents[1] / "docker"
 DB = "sqv_sample"
-SERVERS = ["mysql", "mariadb", "tidb", "postgres", "cockroach", "yugabyte", "mssql", "clickhouse", "oracle", "libsql"]
+SERVERS = ["mysql", "mariadb", "percona", "tidb", "postgres", "cockroach", "yugabyte", "mssql", "clickhouse", "oracle", "libsql"]
 # The image has no shell; the client reads the user and password from the container environment.
 CLICKHOUSE = ["clickhouse", "client", "--multiquery"]
 RESET = f"DROP DATABASE IF EXISTS {DB};\nCREATE DATABASE {DB};\n"
@@ -172,7 +172,7 @@ def load_duckdb(out):
 
 
 LOADERS = {
-    "mysql": load_mysql, "mariadb": load_mysql, "tidb": load_mysql,
+    "mysql": load_mysql, "mariadb": load_mysql, "percona": load_mysql, "tidb": load_mysql,
     "postgres": load_postgres, "cockroach": load_postgres, "yugabyte": load_postgres,
     "mssql": load_mssql, "clickhouse": load_clickhouse, "oracle": load_oracle, "libsql": load_libsql,
 }

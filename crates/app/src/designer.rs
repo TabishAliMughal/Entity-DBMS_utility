@@ -45,6 +45,7 @@ pub struct Designer {
     comment: Entity<InputState>,
     engine: Entity<InputState>,
     checks: Entity<InputState>,
+    options: Entity<InputState>,
     columns: Vec<ColumnRow>,
     indexes: Vec<IndexRow>,
     keys: Vec<KeyRow>,
@@ -107,6 +108,7 @@ impl Designer {
         let comment = tool::input(window, cx, "Comment", "");
         let engine = tool::input(window, cx, "Storage engine", "");
         let checks = tool::input(window, cx, "Check conditions, separated by ;", "");
+        let options = tool::input(window, cx, "Clauses after the columns, for example PARTITION BY or TABLESPACE", "");
         let mut designer = Self {
             ctx,
             schema,
@@ -115,6 +117,7 @@ impl Designer {
             comment,
             engine,
             checks,
+            options,
             columns: Vec::new(),
             indexes: Vec::new(),
             keys: Vec::new(),
@@ -164,7 +167,8 @@ impl Designer {
     }
 
     fn watch_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [self.name.clone(), self.comment.clone(), self.engine.clone(), self.checks.clone()] {
+        let inputs = [&self.name, &self.comment, &self.engine, &self.checks, &self.options].map(Clone::clone);
+        for input in inputs {
             self.watch(&input, window, cx);
         }
     }
@@ -177,6 +181,7 @@ impl Designer {
             (self.comment.clone(), table.comment.clone().unwrap_or_default()),
             (self.engine.clone(), table.engine.clone().unwrap_or_default()),
             (self.checks.clone(), table.checks.join("; ")),
+            (self.options.clone(), table.options.clone().unwrap_or_default()),
         ];
         for (input, value) in values {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -252,6 +257,7 @@ impl Designer {
         table.engine = some(read(&self.engine));
         table.checks =
             read(&self.checks).split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        table.options = some(read(&self.options));
         let mut renamed = Vec::new();
         table.columns = Vec::new();
         let mut primary = Vec::new();
@@ -518,8 +524,10 @@ impl Designer {
                     ),
                 )
                 .children(keys)
-                .child(section_title("Checks (new tables only)"))
-                .child(field(&self.checks, 600.)),
+                .child(section_title("Checks"))
+                .child(field(&self.checks, 600.))
+                .child(section_title("Table options (new tables only)"))
+                .child(field(&self.options, 600.)),
         )
     }
 }

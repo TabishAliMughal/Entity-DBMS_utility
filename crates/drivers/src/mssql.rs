@@ -14,7 +14,7 @@ use sqv_core::{
     ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
     Row, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl, sql,
 };
-use tiberius::{Client, ColumnData, Config, FromSql, QueryItem, error::Error};
+use tiberius::{Client, ColumnData, Config, FromSql, QueryItem, ToSql, error::Error};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
@@ -488,13 +488,14 @@ impl Driver for MsSqlDriver {
 
         for r in self
             .fetch(&format!(
-                "SELECT s.name, o.name, c.definition {from} JOIN sys.check_constraints c \
+                "SELECT s.name, o.name, c.definition, c.name {from} JOIN sys.check_constraints c \
                  ON c.parent_object_id = o.object_id WHERE {filter}"
             ))
             .await?
         {
             if let Some(table) = tables.get_mut(&(text(&r, 0), text(&r, 1))) {
                 table.checks.push(text(&r, 2));
+                table.check_names.push(text(&r, 3));
             }
         }
 
@@ -555,6 +556,33 @@ impl Driver for MsSqlDriver {
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         // `SET` and `USE` must not reach other statements, so the connection is not pooled again.
         self.session().await?.execute(sql).await
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let owned: Vec<Box<dyn ToSql>> = params
+            .iter()
+            .map(|value| -> Box<dyn ToSql> {
+                match value {
+                    Value::Null => Box::new(None::<String>),
+                    Value::Bool(v) => Box::new(*v),
+                    Value::Int(v) => Box::new(*v),
+                    Value::UInt(v) => {
+                        i64::try_from(*v).map_or_else(|_| Box::new(v.to_string()) as Box<dyn ToSql>, |v| Box::new(v))
+                    }
+                    Value::Float(v) => Box::new(*v),
+                    Value::Bytes(v) => Box::new(v.clone()),
+                    Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => Box::new(v.clone()),
+                }
+            })
+            .collect();
+        let borrowed: Vec<&dyn ToSql> = owned.iter().map(AsRef::as_ref).collect();
+        let mut conn = self.conn().await?;
+        let done = conn.execute(sql, &borrowed).await.map(|r| r.total()).map_err(map_err);
+        // The values travel apart from the text, which runs in its own scope; nothing lingers.
+        if !matches!(done, Err(DbError::Connect(_) | DbError::Tls(_))) {
+            self.release(conn);
+        }
+        Ok(ExecResult { rows_affected: done? })
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

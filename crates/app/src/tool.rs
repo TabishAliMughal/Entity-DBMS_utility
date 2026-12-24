@@ -23,6 +23,8 @@ pub struct Ctx {
     pub engine: Engine,
     pub dialect: Dialect,
     pub read_only: bool,
+    /// The server runs on this computer, so its files are at the paths it reports.
+    pub local: bool,
     pub catalog: Arc<Catalog>,
 }
 

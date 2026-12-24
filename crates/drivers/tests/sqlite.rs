@@ -269,3 +269,13 @@ async fn a_session_keeps_its_transaction_and_reports_batches() {
     assert_eq!(batches(&mut *session, "SELECT 1").await.len(), 2);
     session.finish().await.unwrap();
 }
+
+#[tokio::test]
+async fn edits_bind_their_values() {
+    common::bound_edits(&open(Path::new(":memory:")).await).await;
+}
+
+#[tokio::test]
+async fn the_designer_creates_reopens_and_alters() {
+    common::designer(&open(Path::new(":memory:")).await, None).await;
+}

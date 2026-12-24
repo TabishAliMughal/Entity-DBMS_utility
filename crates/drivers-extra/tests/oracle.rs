@@ -145,6 +145,17 @@ async fn server() {
     let read_only = OracleDriver::connect(OracleOptions { read_only: true, ..options.clone() }, wait).await.unwrap();
     let refused = read_only.execute("DELETE FROM project").await;
     assert!(matches!(refused, Err(DbError::Permission(_))), "{refused:?}");
-    let wrong = OracleOptions { password: "wrong".into(), ..options };
+    let wrong = OracleOptions { password: "wrong".into(), ..options.clone() };
     assert!(matches!(OracleDriver::connect(wrong, wait).await, Err(DbError::Auth(_))));
+    common::bound_edits(&db).await;
+    common::designer(&db, Some("SQV_SAMPLE")).await;
+    // The throwaway server gives `system` the same password; only it may create users.
+    let system = OracleDriver::connect(OracleOptions { user: "system".into(), ..options.clone() }, wait).await.unwrap();
+    let base = options.clone();
+    common::user_sign_in(&system, "SQV_SAMPLE", "SQV_SAMPLE.DEPARTMENT", async |user, password| {
+        let options = OracleOptions { user: user.into(), password: password.into(), ..base.clone() };
+        let driver = OracleDriver::connect(options, wait).await?;
+        Ok(Box::new(driver) as Box<dyn Driver>)
+    })
+    .await;
 }

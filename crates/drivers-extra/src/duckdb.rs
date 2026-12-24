@@ -574,6 +574,29 @@ impl Driver for DuckDbDriver {
         self.with(move |conn| execute_on(conn, &sql)).await
     }
 
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        use ::duckdb::types::Value as Bound;
+        let sql = sql.to_owned();
+        let params: Vec<Bound> = params
+            .iter()
+            .map(|value| match value {
+                Value::Null => Bound::Null,
+                Value::Bool(v) => Bound::Boolean(*v),
+                Value::Int(v) => Bound::BigInt(*v),
+                Value::UInt(v) => Bound::UBigInt(*v),
+                Value::Float(v) => Bound::Double(*v),
+                Value::Bytes(v) => Bound::Blob(v.clone()),
+                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => Bound::Text(v.clone()),
+            })
+            .collect();
+        self.with(move |conn| {
+            let mut statement = conn.prepare(&sql).map_err(map_err)?;
+            let rows = statement.execute(::duckdb::params_from_iter(params)).map_err(map_err)?;
+            Ok(ExecResult { rows_affected: rows as u64 })
+        })
+        .await
+    }
+
     async fn apply(&self, statements: &[String]) -> Result<()> {
         let statements = statements.to_vec();
         self.with(move |conn| {

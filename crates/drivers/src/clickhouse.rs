@@ -35,6 +35,8 @@ pub struct ClickHouseDriver {
     options: Arc<ClickHouseOptions>,
     /// Set for a session: `USE` and temporary tables then carry over.
     session: Option<Arc<str>>,
+    /// `param_pN` query parameters; set on the copy that runs a bound statement.
+    params: Arc<[(String, String)]>,
 }
 
 /// Unique across the processes that share a server.
@@ -155,7 +157,13 @@ impl ClickHouseDriver {
         // An IPv6 address needs brackets in a URL.
         let host = if options.host.contains(':') { format!("[{}]", options.host) } else { options.host.clone() };
         let url = format!("{scheme}://{host}:{}/", options.port).into();
-        let driver = Self { client: http::build(builder)?, url, options: Arc::new(options), session: None };
+        let driver = Self {
+            client: http::build(builder)?,
+            url,
+            options: Arc::new(options),
+            session: None,
+            params: Arc::default(),
+        };
         tokio::time::timeout(timeout, http::fetch(&driver, "SELECT 1"))
             .await
             .map_err(|_| DbError::Timeout(format!("no answer within {} s", timeout.as_secs())))??;
@@ -180,6 +188,7 @@ impl ClickHouseDriver {
         if let Some(session) = &self.session {
             params.push(("session_id", session));
         }
+        params.extend(self.params.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         // The written row count is only complete once the statement has ended.
         if sqv_core::sql::first_word(sql) == "INSERT" {
             params.push(("wait_end_of_query", "1"));
@@ -378,6 +387,26 @@ impl Driver for ClickHouseDriver {
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
         http::execute(self, sql).await
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let params = params.iter().enumerate().map(|(i, value)| {
+            let text = match value {
+                Value::Null => "\\N".to_owned(),
+                Value::Bytes(_) => return Err(DbError::Unsupported("binding binary values in ClickHouse".into())),
+                // The server reads a parameter as one field of tab separated input.
+                other => sqv_core::transfer::plain(other)
+                    .unwrap_or_default()
+                    .replace('\\', "\\\\")
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r"),
+            };
+            Ok((format!("param_p{}", i + 1), text))
+        });
+        let mut bound = self.clone();
+        bound.params = params.collect::<Result<Vec<_>>>()?.into();
+        http::execute(&bound, sql).await
     }
 
     async fn session(&self) -> Result<Box<dyn Session>> {

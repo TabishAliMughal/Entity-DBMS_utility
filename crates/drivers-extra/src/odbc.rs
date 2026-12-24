@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use odbc_api::{Connection, ConnectionOptions, Cursor, CursorRow, DataType, ResultSetMetadata as _, environment};
+use odbc_api::parameter::InputParameter;
+use odbc_api::{
+    Connection, ConnectionOptions, Cursor, CursorRow, DataType, IntoParameter as _, ResultSetMetadata as _, environment,
+};
 use sqv_core::*;
 use tokio::sync::mpsc;
 
@@ -481,6 +484,35 @@ impl Driver for OdbcDriver {
             }
         };
         Ok(QueryResult { columns, rows: Box::pin(rows) })
+    }
+
+    async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        self.inner.check_read_only(sql)?;
+        let sql = sql.to_owned();
+        // Text for everything but bytes: the ODBC driver converts to the column's type.
+        let params: Vec<Box<dyn InputParameter>> = params
+            .iter()
+            .map(|value| -> Box<dyn InputParameter> {
+                match value {
+                    Value::Null => Box::new(None::<&str>.into_parameter()),
+                    Value::Bool(v) => Box::new(u8::from(*v).to_string().into_parameter()),
+                    Value::Bytes(v) => Box::new(v.clone().into_parameter()),
+                    Value::Int(v) => Box::new(v.to_string().into_parameter()),
+                    Value::UInt(v) => Box::new(v.to_string().into_parameter()),
+                    Value::Float(v) => Box::new(v.to_string().into_parameter()),
+                    Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => {
+                        Box::new(v.clone().into_parameter())
+                    }
+                }
+            })
+            .collect();
+        self.with(move |conn| {
+            let mut statement = conn.preallocate().map_err(map_err)?;
+            statement.execute(&sql, &params[..]).map_err(map_err)?;
+            let rows = statement.row_count().map_err(map_err)?.unwrap_or(0);
+            Ok(ExecResult { rows_affected: rows as u64 })
+        })
+        .await
     }
 
     async fn execute(&self, sql: &str) -> Result<ExecResult> {
