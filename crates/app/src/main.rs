@@ -5,6 +5,7 @@ mod connection;
 mod data;
 mod grid;
 mod objects;
+mod plan;
 mod query;
 mod shell;
 mod theme;

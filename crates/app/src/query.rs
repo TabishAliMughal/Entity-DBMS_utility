@@ -21,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::complete::Completions;
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid};
-use crate::{icon, rt};
+use crate::{icon, plan, rt};
 
 actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenScript, SaveScript]);
 
@@ -38,6 +38,8 @@ struct ResultSet {
     sql: String,
     data: Arc<Data>,
     message: String,
+    /// Set for the result of Explain.
+    plan: Option<Arc<Vec<plan::Step>>>,
 }
 
 /// What a running script reports while it runs.
@@ -76,6 +78,9 @@ pub struct QueryTab {
     results: Vec<ResultSet>,
     current: usize,
     running: Option<CancelToken>,
+    explaining: bool,
+    /// Shows a plan as the grid instead of the tree.
+    plan_table: bool,
     error: Option<String>,
     /// Run the whole script as soon as the connection is up.
     pending: bool,
@@ -141,6 +146,8 @@ impl QueryTab {
             results: Vec::new(),
             current: 0,
             running: None,
+            explaining: false,
+            plan_table: false,
             error: None,
             pending: false,
             autocommit: true,
@@ -235,9 +242,50 @@ impl QueryTab {
         self.start(statements, cx);
     }
 
+    /// Shows the server's plan for the statement at the cursor; nothing is executed.
+    fn explain(&mut self, cx: &mut Context<Self>) {
+        let Some((_, statement)) = self.statements(false, cx).into_iter().next() else { return };
+        let Some(connection) = self.connection.clone() else {
+            self.error = Some("Not connected. Choose a connection in the sidebar.".into());
+            cx.notify();
+            return;
+        };
+        if self.running.is_some() || self.explaining {
+            return;
+        }
+        self.explaining = true;
+        self.error = None;
+        self.mark_error(cx);
+        self.status = "Explaining…".into();
+        let sql = statement.clone();
+        // shortcut: asked on a pooled connection, so temporary tables of this tab are not seen.
+        let task = rt().spawn(async move { connection.driver.explain(&sql).await });
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            this.update(cx, |this, cx| {
+                this.explaining = false;
+                match done {
+                    Ok(Ok(found)) => {
+                        let steps = plan::steps(&found);
+                        let data = Arc::new(plan::table(&steps));
+                        let message = format!("{} plan steps", steps.len());
+                        this.status.clone_from(&message);
+                        this.results = vec![ResultSet { sql: statement, data, message, plan: Some(Arc::new(steps)) }];
+                        this.show(0, cx);
+                    }
+                    Ok(Err(e)) => (this.status, this.error) = ("Failed".into(), Some(e.to_string())),
+                    Err(e) => (this.status, this.error) = ("Failed".into(), Some(e.to_string())),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Runs statements, each with the editor line it starts on.
     fn start(&mut self, statements: Vec<(usize, String)>, cx: &mut Context<Self>) {
-        if self.running.is_some() || statements.is_empty() {
+        if self.running.is_some() || self.explaining || statements.is_empty() {
             return;
         }
         let Some(connection) = self.connection.clone() else {
@@ -354,7 +402,7 @@ impl QueryTab {
     /// Puts what has arrived of the running statement on screen.
     fn progress(&mut self, step: Progress, cx: &mut Context<Self>) {
         if let Progress::Statement(sql) = step {
-            self.results.push(ResultSet { sql, data: Arc::default(), message: String::new() });
+            self.results.push(ResultSet { sql, data: Arc::default(), message: String::new(), plan: None });
             return;
         }
         let Some(index) = self.results.len().checked_sub(1) else { return };
@@ -596,6 +644,7 @@ impl QueryTab {
             Button::new(id).label(label).icon(icon(name)).ghost().small()
         };
         h_flex()
+            .flex_wrap()
             .gap_1()
             .px_2()
             .py_1()
@@ -620,6 +669,12 @@ impl QueryTab {
                     .disabled(!running)
                     .on_click(cx.listener(|this, _, _, _| this.cancel())),
             )
+            .children(self.connection.as_ref().is_some_and(|c| c.driver.capabilities().has_explain).then(|| {
+                button("explain", "Explain", "list-tree")
+                    .tooltip("Show the plan of the selection or the statement at the cursor")
+                    .disabled(running || self.explaining)
+                    .on_click(cx.listener(|this, _, _, cx| this.explain(cx)))
+            }))
             .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
                 Button::new("autocommit")
@@ -706,6 +761,37 @@ impl QueryTab {
             )
     }
 
+    fn grid_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.results_bar(cx))
+            .child(div().flex_1().min_h_0().child(DataTable::new(&self.table).bordered(false)))
+            .into_any_element()
+    }
+
+    fn plan_view(&self, steps: &[plan::Step], cx: &mut Context<Self>) -> AnyElement {
+        let choice = |id: &'static str, label: &'static str, table: bool| {
+            Button::new(id).label(label).ghost().small().selected(self.plan_table == table).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.plan_table = table;
+                    cx.notify();
+                },
+            ))
+        };
+        let bar = h_flex().gap_1().px_2().py_1().child(choice("plan-tree", "Tree", false)).child(choice(
+            "plan-grid",
+            "Table",
+            true,
+        ));
+        let body = if self.plan_table {
+            self.grid_view(cx)
+        } else {
+            div().flex_1().min_h_0().child(plan::tree(steps, cx)).into_any_element()
+        };
+        v_flex().flex_1().min_h_0().child(bar).child(body).into_any_element()
+    }
+
     fn results(&self, cx: &mut Context<Self>) -> AnyElement {
         let message = |text: String, color: Hsla| div().flex_none().p_3().text_sm().text_color(color).child(text);
         let error = self.error.clone().map(|e| message(e, cx.theme().danger));
@@ -718,17 +804,11 @@ impl QueryTab {
                 )
                 .into_any_element(),
             ),
+            Some(ResultSet { plan: Some(steps), .. }) => Some(self.plan_view(steps, cx)),
             Some(set) if set.data.columns.is_empty() => {
                 Some(message(set.message.clone(), cx.theme().foreground).into_any_element())
             }
-            Some(_) => Some(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.results_bar(cx))
-                    .child(div().flex_1().min_h_0().child(DataTable::new(&self.table).bordered(false)))
-                    .into_any_element(),
-            ),
+            Some(_) => Some(self.grid_view(cx)),
         };
         v_flex().size_full().children(error).children(body).into_any_element()
     }
