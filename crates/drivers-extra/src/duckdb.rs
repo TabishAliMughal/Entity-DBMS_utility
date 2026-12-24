@@ -595,6 +595,7 @@ impl Driver for DuckDbDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
+        let sql = sqv_core::sql::single(D, sql)?;
         let sql = format!("EXPLAIN (FORMAT JSON) {sql}");
         let set = self.with(move |conn| fetch(conn, &sql)).await?;
         let json = set.rows.first().and_then(|r| opt(r, 1)).unwrap_or_default();
