@@ -55,7 +55,7 @@ pub fn apply(dark: bool, accent: Option<u32>, mica: bool, cx: &mut App) {
     let on_accent = c(if (r * 299 + g * 587 + b * 114) / 1000 > 140 { 0x101010 } else { 0xffffff });
     let accent = c(accent_value);
     let text = pick(0xf2f2f2, 0x171717);
-    let muted = pick(0x9a9a9a, 0x5b5b5b);
+    let muted = pick(0xa0a0a0, 0x5b5b5b);
     // The backdrop takes the colour mode of Windows, so it would grey out a theme of the other mode.
     // shortcut: no Mica then; set the window's immersive dark mode if both are ever needed.
     let system_dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);

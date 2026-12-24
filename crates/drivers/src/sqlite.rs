@@ -382,7 +382,11 @@ async fn fetch_on(conn: &mut PoolConnection<Sqlite>, sql: &str) -> Result<DataSe
 fn result_columns(columns: &[sqlx::sqlite::SqliteColumn]) -> Vec<ResultColumn> {
     columns
         .iter()
-        .map(|c| ResultColumn { name: c.name().to_owned(), data_type: c.type_info().name().to_owned() })
+        .map(|c| {
+            // An expression has no declared type; "NULL" would read as the value.
+            let data_type = Some(c.type_info().name()).filter(|t| *t != "NULL").unwrap_or_default();
+            ResultColumn { name: c.name().to_owned(), data_type: data_type.to_owned() }
+        })
         .collect()
 }
 

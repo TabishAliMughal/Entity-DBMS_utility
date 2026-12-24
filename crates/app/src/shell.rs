@@ -384,6 +384,18 @@ impl Shell {
         self.active = self.tabs.len() - 1;
     }
 
+    /// Switches tabs; a query tab takes the keyboard so that Ctrl+Enter works at once.
+    fn show_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        if let Some(TabKind::Query(query)) = self.tabs.get(index).map(|t| &t.kind) {
+            let editor = query.read(cx).editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn new_query(&mut self, connection: Option<String>, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let connection = connection.or_else(|| self.current_connection(cx));
         self.add_query(String::new(), connection, sql, window, cx);
@@ -555,6 +567,14 @@ impl Shell {
 
     fn connect(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(profile) = self.profile(&id).cloned() else { return };
+        // A query tab without a connection takes the one clicked in the sidebar.
+        if let TabKind::Query(query) = &self.tabs[self.active].kind
+            && query.read(cx).connection_id.is_none()
+        {
+            let query = query.clone();
+            query.update(cx, |query, _| query.connection_id = Some(id.clone()));
+            self.bind(&query, cx);
+        }
         let live = self.live.entry(id.clone()).or_default();
         if live.busy || live.connection.is_some() {
             return;
@@ -895,6 +915,8 @@ impl Shell {
         let kind = TabKind::Tool { view: view.into(), connection, icon, dirty: false };
         self.tabs.push(TabState { title, kind, _events: events });
         self.active = self.tabs.len() - 1;
+        // A tool tab has nothing focused of its own; without this Ctrl+W and Ctrl+T stop working.
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1389,17 +1411,25 @@ impl Shell {
             if i == 0 {
                 return shown;
             }
-            shown.suffix(Button::new(("close", i)).icon(icon("close")).ghost().xsmall().mr_1().on_click(cx.listener(
-                move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.ask_close(i, window, cx);
-                },
-            )))
+            shown.suffix(
+                Button::new(("close", i))
+                    .icon(icon("close"))
+                    .ghost()
+                    .xsmall()
+                    .mr_1()
+                    .tooltip("Close tab (Ctrl+W)")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.ask_close(i, window, cx);
+                    })),
+            )
         });
         TitleBar::new().child(
             h_flex()
                 .gap_1()
                 .flex_1()
+                // Zero width, then grow: many tabs must not push the window buttons off.
+                .w_0()
                 .min_w_0()
                 .child(
                     Button::new("sidebar")
@@ -1418,10 +1448,7 @@ impl Shell {
                         .children(tabs)
                         .selected_index(self.active)
                         .max_width(px(220.))
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            this.active = *index;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, index: &usize, window, cx| this.show_tab(*index, window, cx))),
                 )
                 .child(
                     Button::new("new-tab")
@@ -2263,9 +2290,8 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Palette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.new_query(None, String::new(), window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.ask_close(this.active, window, cx)))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                this.active = (this.active + 1) % this.tabs.len();
-                cx.notify();
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.show_tab((this.active + 1) % this.tabs.len(), window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, _, cx| this.change_settings(cx, |s| s.sidebar = !s.sidebar)),
