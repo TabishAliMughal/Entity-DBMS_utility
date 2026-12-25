@@ -9,7 +9,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
-New-Item -ItemType Directory -Force $OutDir | Out-Null
+# Full path: ISCC resolves a relative OutDir against the script's folder, not this one.
+$OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
 foreach ($a in $Arch) {
     $triple = @{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$a]
     cargo build --release --locked -p sqv-app --target $triple --manifest-path (Join-Path $root 'Cargo.toml')
