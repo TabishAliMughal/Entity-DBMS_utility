@@ -6,6 +6,7 @@ pub mod diagram;
 pub mod edit;
 pub mod sql;
 pub mod transfer;
+pub mod url;
 
 mod catalog;
 mod change;

@@ -875,6 +875,7 @@ pub fn format_of(path: &std::path::Path) -> Format {
         "json" => Format::Json,
         "sql" => Format::SqlInsert,
         "xlsx" => Format::Xlsx,
+        "md" => Format::Markdown,
         _ => Format::Csv,
     }
 }

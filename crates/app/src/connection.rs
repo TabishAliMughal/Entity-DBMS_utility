@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use sqv_core::url::{ParsedUrl, parse_url};
 use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, HttpTarget, SshTunnel, Target, TlsMode};
 use sqv_drivers::{Secrets, store, trust_host_key};
 use sqv_drivers_extra::{DuckDbDriver, connect};
@@ -112,6 +113,8 @@ pub struct ConnectionForm {
     warehouse: Entity<InputState>,
     role: Entity<InputState>,
     odbc: Entity<InputState>,
+    /// A connection URL to fill the form from.
+    paste: Entity<InputState>,
     busy: bool,
     message: Option<(bool, String)>,
     unknown_host: Option<(String, u16, String)>,
@@ -207,11 +210,48 @@ impl ConnectionForm {
             warehouse: input(http.warehouse.clone().unwrap_or_default(), "Warehouse (optional)", false),
             role: input(http.role.clone().unwrap_or_default(), "Role (optional)", false),
             odbc: input(odbc, "DSN=name;UID=user  or  Driver={...};Server=...;UID=user", false),
+            paste: input(String::new(), "postgres://user:password@host:5432/database", true),
             original: profile,
             busy: false,
             message: None,
             unknown_host: None,
         }
+    }
+
+    /// Fills the fields from the pasted URL, which is then dropped as it may hold a password.
+    fn fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ParsedUrl { engine, target, password } = match parse_url(&self.paste.read(cx).value()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.message = Some((false, e.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let mut set = |input: &Entity<InputState>, value: String| {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        };
+        let path = |p: Option<PathBuf>| p.map(|p| p.display().to_string()).unwrap_or_default();
+        match target {
+            Target::File { path: file } => set(&self.file, file.display().to_string()),
+            Target::Host(h) => {
+                set(&self.host, h.host);
+                set(&self.port, h.port.to_string());
+                set(&self.user, h.user);
+                set(&self.database, h.database.unwrap_or_default());
+                set(&self.ca_file, path(h.ca_file));
+                self.tls = h.tls;
+                self.ssh = false;
+            }
+            Target::Http(h) => set(&self.url, h.url),
+            Target::Odbc { .. } => {}
+        }
+        set(&self.password, password.unwrap_or_default());
+        set(&self.paste, String::new());
+        self.engine = engine;
+        self.unknown_host = None;
+        self.message = Some((true, "Filled from the URL. Check the fields, then test or save.".into()));
+        cx.notify();
     }
 
     fn text(input: &Entity<InputState>, cx: &App) -> String {
@@ -447,14 +487,16 @@ impl Render for ConnectionForm {
         let colors = h_flex().gap_2().children(std::iter::once(None).chain(COLORS.map(Some)).map(|color| {
             let name = color.map(|c| c.0.to_owned());
             let selected = self.color == name;
-            div()
-                .id(ElementId::Name(color.map_or("none", |c| c.0).into()))
+            let label = color.map_or("No colour tag".into(), |c| format!("Colour tag {}", c.0));
+            Button::new(ElementId::Name(color.map_or("none", |c| c.0).into()))
+                .accessibility_label(label)
+                .aria_selected(selected)
+                .ghost()
                 .size_5()
-                .rounded_full()
+                .rounded(px(10.))
                 .border_2()
                 .border_color(if selected { cx.theme().foreground } else { cx.theme().border })
                 .when_some(color, |d, c| d.bg(rgb(c.1)))
-                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.color = name.clone();
                     cx.notify();
@@ -462,6 +504,17 @@ impl Render for ConnectionForm {
         }));
 
         let general = card(cx)
+            .child(field(
+                "From URL",
+                h_flex().gap_1().child(div().flex_1().child(Input::new(&self.paste).small().mask_toggle())).child(
+                    Button::new("fill")
+                        .label("Fill form")
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.fill(window, cx))),
+                ),
+                cx,
+            ))
             .child(field("Engine", engines, cx))
             .child(field("Name", Input::new(&self.name).small(), cx))
             .child(field("Colour tag", colors, cx))

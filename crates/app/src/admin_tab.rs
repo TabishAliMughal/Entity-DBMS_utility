@@ -12,9 +12,10 @@ use sqv_core::Driver;
 use sqv_core::transfer::plain;
 use sqv_core::{DataSet, Dialect, Engine, Result, StatKind};
 use sqv_drivers::admin::{UserAction, maintenance, user_sql};
+use sqv_drivers::service::{self, Action, Service, State};
 
-use crate::config_file;
 use crate::tool::{self, Ctx, ToolEvent, button, fetch};
+use crate::{config_file, data, rt};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -25,6 +26,7 @@ enum Section {
     Logs,
     Maintenance,
     Config,
+    Service,
 }
 
 /// The statement that changes a server variable.
@@ -135,6 +137,9 @@ pub struct AdminTab {
     opened: Option<(PathBuf, bool)>,
     message: String,
     failed: bool,
+    services: Vec<Service>,
+    /// A start or stop is under way.
+    changing: bool,
     _events: Vec<Subscription>,
 }
 
@@ -170,6 +175,8 @@ impl AdminTab {
             found: None,
             message: String::new(),
             failed: false,
+            services: Vec::new(),
+            changing: false,
             ctx,
             schema,
             _events: events,
@@ -232,7 +239,10 @@ impl AdminTab {
         if section == Section::Config {
             self.find_config(cx);
         }
-        if matches!(section, Section::Maintenance | Section::Config) {
+        if section == Section::Service {
+            self.load_services(cx);
+        }
+        if matches!(section, Section::Maintenance | Section::Config | Section::Service) {
             cx.notify();
             return;
         }
@@ -380,6 +390,85 @@ impl AdminTab {
         cx.notify();
     }
 
+    fn load_services(&mut self, cx: &mut Context<Self>) {
+        let dialect = self.ctx.dialect;
+        let task = rt().spawn_blocking(move || service::of_dialect(&service::Windows, dialect));
+        cx.spawn(async move |this, cx| {
+            let done = task.await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(Ok(found)) => this.services = found,
+                    Ok(Err(e)) => (this.message, this.failed) = (e.to_string(), true),
+                    Err(e) => (this.message, this.failed) = (e.to_string(), true),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Asks first: this changes the computer, not only the database.
+    fn change_service(&mut self, name: String, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let question = format!("{action:?} the Windows service {name}?");
+        let detail = "Everyone using this server is affected. Windows asks for administrator rights.";
+        let answer =
+            window.prompt(PromptLevel::Warning, &question, Some(detail), &[&format!("{action:?}"), "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let task = rt().spawn_blocking(move || {
+                service::perform(&service::Windows, &name, action, std::time::Duration::from_secs(60))
+            });
+            if this
+                .update(cx, |this, cx| {
+                    (this.changing, this.message, this.failed) = (true, "Waiting for Windows…".into(), false);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let done = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.changing = false;
+                (this.message, this.failed) = match done {
+                    Ok(Ok(())) => ("Done.".into(), false),
+                    Ok(Err(e)) => (e.to_string(), true),
+                    Err(e) => (e.to_string(), true),
+                };
+                this.load_services(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn service_list(&self, cx: &mut Context<Self>) -> Div {
+        let rows = self.services.iter().enumerate().map(|(i, found)| {
+            let (running, stopped) = (found.state == State::Running, found.state == State::Stopped);
+            let act = |id: &'static str, label: &'static str, action: Action, on: bool, cx: &mut Context<Self>| {
+                let name = found.name.clone();
+                button((id, i), label).disabled(!on || self.changing || self.ctx.read_only).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.change_service(name.clone(), action, window, cx);
+                    },
+                ))
+            };
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().w(px(260.)).child(found.name.clone()))
+                .child(div().w(px(90.)).child(format!("{:?}", found.state)))
+                .child(act("start", "Start", Action::Start, stopped, cx))
+                .child(act("stop", "Stop", Action::Stop, running, cx))
+                .child(act("restart", "Restart", Action::Restart, running, cx))
+        });
+        let rows: Vec<_> = rows.collect();
+        let empty = rows.is_empty().then(|| div().child("No service of this kind of server was found."));
+        v_flex().flex_1().min_h_0().p_3().gap_2().text_sm().children(empty).children(rows)
+    }
+
     fn kill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.selected else { return };
         let Some(id) = self.data.rows.get(row).and_then(|r| r.first()).and_then(plain) else { return };
@@ -428,6 +517,10 @@ impl Render for AdminTab {
         sections.push((Section::Maintenance, "Maintenance"));
         if self.ctx.local && matches!(self.ctx.dialect, Dialect::MySql | Dialect::Postgres) {
             sections.push((Section::Config, "Config file"));
+        }
+        // Off until the user turns it on in Settings.
+        if self.ctx.local && data::load::<data::Settings>("settings.toml").services {
+            sections.push((Section::Service, "Service"));
         }
         let section = self.section;
         let tabs = tool::bar(cx)
@@ -522,7 +615,9 @@ impl Render for AdminTab {
                 )
                 .child(div().flex_1().min_h_0().child(tool::preview(&self.shown, cx)))
         });
-        let body = if section == Section::Maintenance {
+        let body = if section == Section::Service {
+            self.service_list(cx)
+        } else if section == Section::Maintenance {
             div().flex_1().p_3().text_sm().child("Name a table, pick an action, read the statement and apply it.")
         } else if section == Section::Config {
             div().flex_1().min_h_0().child(Editor::new(&self.config).h(relative(1.)).appearance(false))

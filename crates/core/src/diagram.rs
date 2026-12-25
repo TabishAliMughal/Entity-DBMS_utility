@@ -444,6 +444,15 @@ impl Scene {
         svg_png(&self.svg(notation, dark), width, height, scale)
     }
 
+    /// A one page PDF of the light theme picture, for printing.
+    /// shortcut: the page holds a picture, so its text cannot be selected; draw PDF text if asked.
+    pub fn pdf(&self, notation: Notation) -> Result<Vec<u8>> {
+        let (width, height) = self.size();
+        let scale = ((MAX_PIXELS / f64::from(width * height)).sqrt() * 0.99).min(2.0) as f32;
+        let pixels = raster(&self.svg(notation, false), width, height, scale)?;
+        Ok(pdf_page(pixels.width(), pixels.height(), pixels.data(), (width, height)))
+    }
+
     fn describe(&self, e: &Edge) -> String {
         format!(
             "{}({}) -> {}({}){}",
@@ -661,6 +670,10 @@ fn edge(
 
 /// An SVG picture of `width` by `height` drawn `scale` times as large.
 pub fn svg_png(svg: &str, width: f32, height: f32, scale: f32) -> Result<Vec<u8>> {
+    raster(svg, width, height, scale)?.encode_png().map_err(|e| DbError::Other(e.to_string()))
+}
+
+fn raster(svg: &str, width: f32, height: f32, scale: f32) -> Result<resvg::tiny_skia::Pixmap> {
     use resvg::{tiny_skia, usvg};
 
     let (w, h) = ((width * scale).ceil(), (height * scale).ceil());
@@ -673,7 +686,55 @@ pub fn svg_png(svg: &str, width: f32, height: f32, scale: f32) -> Result<Vec<u8>
     let mut pixels =
         tiny_skia::Pixmap::new(w as u32, h as u32).ok_or_else(|| DbError::Other("the picture is empty".into()))?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixels.as_mut());
-    pixels.encode_png().map_err(|e| DbError::Other(e.to_string()))
+    Ok(pixels)
+}
+
+/// An RGBA picture filling one page of `size` in pixels of 1/96 inch.
+fn pdf_page(width: u32, height: u32, rgba: &[u8], size: (f32, f32)) -> Vec<u8> {
+    let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+    let image = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6);
+    // In points; PDF readers stop at 14400.
+    let fit = (14_400.0 / size.0.max(size.1)).min(0.75);
+    let (w, h) = (size.0 * fit, size.1 * fit);
+    let draw = format!("q {w:.2} 0 0 {h:.2} 0 0 cm /I Do Q");
+
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut object = |head: String, stream: Option<&[u8]>| {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{head}\n", offsets.len()).bytes());
+        if let Some(stream) = stream {
+            out.extend(b"stream\n");
+            out.extend(stream);
+            out.extend(b"\nendstream\n");
+        }
+        out.extend(b"endobj\n");
+    };
+    object("<< /Type /Catalog /Pages 2 0 R >>".into(), None);
+    object("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None);
+    object(
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2} {h:.2}] /Contents 4 0 R \
+             /Resources << /XObject << /I 5 0 R >> >> >>"
+        ),
+        None,
+    );
+    object(format!("<< /Length {} >>", draw.len()), Some(draw.as_bytes()));
+    object(
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB \
+             /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+            image.len()
+        ),
+        Some(&image),
+    );
+    let table = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for offset in &offsets {
+        out.extend(format!("{offset:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", offsets.len() + 1).bytes());
+    out
 }
 
 /// Middle of the row of `column`, or of the header.
@@ -861,5 +922,19 @@ mod tests {
         assert!(took.as_secs_f32() < 2.0, "{took:?}");
         assert_eq!(scene.edges.len(), 360);
         assert!(!overlaps(&scene));
+    }
+
+    #[test]
+    fn the_pdf_is_one_page_with_a_white_picture() {
+        let catalog = Catalog {
+            schemas: vec![Schema { name: "s".into(), tables: vec![table("a", &["id"], &[])], ..Default::default() }],
+        };
+        let pdf = Scene::from_catalog(&catalog, false).pdf(Notation::CrowsFoot).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4") && pdf.ends_with(b"%%EOF\n"));
+        // The cross reference points at each object.
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches(" 00000 n ").count(), 5);
+        let at: usize = text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+        assert!(pdf[at..].starts_with(b"xref"));
     }
 }

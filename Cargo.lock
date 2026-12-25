@@ -8086,6 +8086,8 @@ dependencies = [
  "csv",
  "futures-core",
  "futures-util",
+ "miniz_oxide 0.9.1",
+ "percent-encoding",
  "resvg",
  "rust_xlsxwriter",
  "serde",
@@ -8093,6 +8095,7 @@ dependencies = [
  "thiserror 2.0.23",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+ "url",
 ]
 
 [[package]]

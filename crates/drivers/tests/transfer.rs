@@ -74,6 +74,13 @@ async fn every_format_round_trips() {
     let file = scratch("v.xlsx");
     export(source(&db).await, Format::Xlsx, &file, &options, None, |_| {}).await.unwrap();
     assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
+
+    let file = scratch("v.md");
+    export(source(&db).await, Format::Markdown, &file, &options, None, |_| {}).await.unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    // A header, a rule and one line a row, whatever the values hold.
+    assert_eq!(text.lines().count(), 5, "{text}");
+    assert!(text.lines().all(|l| l.starts_with("| ") || l.starts_with("| --- |")), "{text}");
 }
 
 #[tokio::test]

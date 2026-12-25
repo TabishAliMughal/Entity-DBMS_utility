@@ -11,6 +11,7 @@ mod designer;
 mod diagram_view;
 mod finder;
 mod grid;
+mod instance;
 mod object_editor;
 mod objects;
 mod plan;
@@ -40,6 +41,17 @@ pub fn icon(name: &str) -> Icon {
 }
 
 fn main() {
+    // Held until the app ends.
+    let Some(_lock) = instance::claim(&data::dir()) else {
+        instance::raise(&data::dir());
+        return;
+    };
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        data::log(&info.to_string());
+        report(info);
+    }));
+    data::log(concat!("started ", env!("CARGO_PKG_VERSION")));
     // Pools spawn their cleanup when they are dropped, which can happen on the UI thread.
     let _runtime = rt().enter();
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {

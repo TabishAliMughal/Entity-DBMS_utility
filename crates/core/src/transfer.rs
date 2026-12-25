@@ -20,6 +20,8 @@ pub enum Format {
     Json,
     SqlInsert,
     Xlsx,
+    /// A table for documents; written only.
+    Markdown,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,6 +132,13 @@ enum Writer {
     Json(BufWriter<File>, Vec<String>, bool),
     Insert(BufWriter<File>, Dialect, String),
     Xlsx(Box<rust_xlsxwriter::Workbook>, u32),
+    Markdown(BufWriter<File>),
+}
+
+/// Text as a table cell that cannot end the cell, the row, or become HTML.
+fn cell(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('\\', "\\\\").replace('|', "\\|");
+    text.replace("\r\n", "<br>").replace(['\r', '\n'], "<br>")
 }
 
 impl Writer {
@@ -171,6 +180,13 @@ impl Writer {
                     sheet.write_string(0, u16::try_from(i).map_err(io)?, &column.name).map_err(io)?;
                 }
                 Self::Xlsx(Box::new(book), 0)
+            }
+            Format::Markdown => {
+                let mut out = file()?;
+                let names: Vec<String> = columns.iter().map(|c| cell(&c.name)).collect();
+                writeln!(out, "| {} |", names.join(" | ")).map_err(io)?;
+                writeln!(out, "|{}", " --- |".repeat(columns.len())).map_err(io)?;
+                Self::Markdown(out)
             }
         })
     }
@@ -223,6 +239,11 @@ impl Writer {
                 }
                 Ok(())
             }
+            Self::Markdown(out) => {
+                let cells: Vec<String> =
+                    row.iter().map(|v| plain(v).map_or_else(|| "NULL".into(), |t| cell(&t))).collect();
+                writeln!(out, "| {} |", cells.join(" | ")).map_err(io)
+            }
         }
     }
 
@@ -230,7 +251,7 @@ impl Writer {
         match self {
             Self::Delimited(mut out, _) => out.flush().map_err(io),
             Self::Json(mut out, ..) => out.write_all(b"\n]\n").and_then(|()| out.flush()).map_err(io),
-            Self::Insert(mut out, ..) => out.flush().map_err(io),
+            Self::Insert(mut out, ..) | Self::Markdown(mut out) => out.flush().map_err(io),
             Self::Xlsx(mut book, _) => book.save(path).map_err(io),
         }
     }

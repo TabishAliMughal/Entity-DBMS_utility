@@ -244,22 +244,22 @@ impl DiagramView {
         });
     }
 
-    fn export(&mut self, png: bool, scale: f32, cx: &mut Context<Self>) {
+    /// Writes the picture as `svg`, `png` or `pdf`.
+    fn export(&mut self, kind: &'static str, scale: f32, cx: &mut Context<Self>) {
         let scene = self.scene.clone();
         let (notation, dark) = (self.notation, cx.theme().mode.is_dark());
-        let name = format!(
-            "{}.{}",
-            if self.schema.is_empty() { "diagram" } else { &self.schema },
-            if png { "png" } else { "svg" }
-        );
+        let name = format!("{}.{kind}", if self.schema.is_empty() { "diagram" } else { &self.schema });
         let chosen = cx.prompt_for_new_path(&home(), Some(&name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else { return };
             let file: PathBuf = path.clone();
             let done = rt()
                 .spawn_blocking(move || {
-                    let bytes =
-                        if png { scene.png(notation, dark, scale)? } else { scene.svg(notation, dark).into_bytes() };
+                    let bytes = match kind {
+                        "png" => scene.png(notation, dark, scale)?,
+                        "pdf" => scene.pdf(notation)?,
+                        _ => scene.svg(notation, dark).into_bytes(),
+                    };
                     std::fs::write(file, bytes).map_err(|e| sqv_core::DbError::Other(e.to_string()))
                 })
                 .await;
@@ -624,10 +624,11 @@ impl Render for DiagramView {
                 },
             )))
             .child(div().flex_1())
-            .child(button("svg", "Export SVG").on_click(cx.listener(|this, _, _, cx| this.export(false, 1.0, cx))))
-            .child(button("png1", "PNG 1x").on_click(cx.listener(|this, _, _, cx| this.export(true, 1.0, cx))))
-            .child(button("png2", "PNG 2x").on_click(cx.listener(|this, _, _, cx| this.export(true, 2.0, cx))))
-            .child(button("png4", "PNG 4x").on_click(cx.listener(|this, _, _, cx| this.export(true, 4.0, cx))));
+            .child(button("svg", "Export SVG").on_click(cx.listener(|this, _, _, cx| this.export("svg", 1.0, cx))))
+            .child(button("png1", "PNG 1x").on_click(cx.listener(|this, _, _, cx| this.export("png", 1.0, cx))))
+            .child(button("png2", "PNG 2x").on_click(cx.listener(|this, _, _, cx| this.export("png", 2.0, cx))))
+            .child(button("png4", "PNG 4x").on_click(cx.listener(|this, _, _, cx| this.export("png", 4.0, cx))))
+            .child(button("pdf", "Print to PDF").on_click(cx.listener(|this, _, _, cx| this.export("pdf", 1.0, cx))));
 
         let tables = self.tables(cx);
         let canvas_area = div()

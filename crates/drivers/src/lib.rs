@@ -10,6 +10,7 @@ mod mssql;
 mod mysql;
 mod postgres;
 pub mod schemas;
+pub mod service;
 mod snowflake;
 mod sqlite;
 mod sqlite_ddl;

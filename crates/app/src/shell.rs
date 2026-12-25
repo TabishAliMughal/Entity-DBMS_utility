@@ -47,7 +47,10 @@ use crate::tool::{Ctx, ToolEvent};
 use crate::wizard::Wizard;
 use crate::{icon, rt, theme, workbench};
 
-actions!(shell, [Palette, NewQuery, CloseTab, NextTab, ToggleSidebar, ToggleInspector, OpenSettings, ClosePalette]);
+actions!(
+    shell,
+    [Palette, NewQuery, CloseTab, NextTab, ToggleSplit, ToggleSidebar, ToggleInspector, OpenSettings, ClosePalette]
+);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -57,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTab, Some("Shell")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Shell")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Shell")),
+        KeyBinding::new("ctrl-\\", ToggleSplit, Some("Shell")),
         KeyBinding::new("ctrl-i", ToggleInspector, Some("Shell")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("Shell")),
         KeyBinding::new("escape", ClosePalette, Some("Palette")),
@@ -103,6 +107,52 @@ struct Live {
     error: Option<String>,
 }
 
+/// Where the tab at `index` is after the tab at `from` was moved to `to`.
+fn moved(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// The two shown tabs after the one at `closed` is gone: the active one and, if the split stays,
+/// the other one. `active` is after the close as if there were no split.
+fn after_close(active: usize, other: Option<usize>, closed: usize) -> (usize, Option<usize>) {
+    let shift = |i: usize| if i > closed { i - 1 } else { i };
+    match other {
+        None => (if active >= closed { active - 1 } else { active }, None),
+        // The focused pane goes; the one that stays takes the whole width.
+        Some(other) if active == closed => (shift(other), None),
+        Some(other) if other == closed => (shift(active), None),
+        Some(other) => (shift(active), Some(shift(other))),
+    }
+}
+
+/// A tab being dragged along the strip.
+#[derive(Clone)]
+struct DraggedTab {
+    index: usize,
+    title: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().foreground)
+            .text_sm()
+            .child(self.title.clone())
+    }
+}
+
 /// The object the inspector describes.
 struct Inspected {
     connection: String,
@@ -132,6 +182,8 @@ enum Act {
     ImportWorkbench,
     Export(String, ObjectRef),
     CheckUpdate,
+    Split,
+    Logs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +210,12 @@ pub struct Shell {
     live: HashMap<String, Live>,
     tabs: Vec<TabState>,
     active: usize,
+    /// The tab shown beside the active one.
+    other: Option<usize>,
+    /// Whether the active tab is the right one of the two.
+    on_right: bool,
+    /// The message last written to the log.
+    logged: String,
     tree: Entity<tree::TreeState>,
     /// Table rows that have been expanded; only their columns are built.
     opened: HashSet<String>,
@@ -239,6 +297,9 @@ impl Shell {
             live: HashMap::new(),
             tabs: vec![TabState { title: "Home".into(), kind: TabKind::Home, _events: Vec::new() }],
             active: 0,
+            other: None,
+            on_right: false,
+            logged: String::new(),
             tree: cx.new(|cx| tree::TreeState::new(cx)),
             opened: HashSet::new(),
             items: Vec::new(),
@@ -386,7 +447,7 @@ impl Shell {
 
     /// Switches tabs; a query tab takes the keyboard so that Ctrl+Enter works at once.
     fn show_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = index;
+        self.activate(index);
         if let Some(TabKind::Query(query)) = self.tabs.get(index).map(|t| &t.kind) {
             let editor = query.read(cx).editor.clone();
             editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -394,6 +455,40 @@ impl Shell {
             self.focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Puts a tab in the focused pane, or moves the focus to the pane that shows it.
+    fn activate(&mut self, index: usize) {
+        if self.other == Some(index) {
+            self.other = Some(self.active);
+            self.on_right = !self.on_right;
+        }
+        self.active = index;
+    }
+
+    /// Shows the tab next to the active one beside it, or closes the second pane.
+    fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.other.take().is_none() {
+            if self.tabs.len() == 1 {
+                self.new_query(None, String::new(), window, cx);
+            }
+            let next = self.active + 1;
+            self.other = Some(if next < self.tabs.len() { next } else { self.active - 1 });
+            self.on_right = false;
+        }
+        self.show_tab(self.active, window, cx);
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Home stays first.
+        if from == 0 || to == 0 || from == to || from.max(to) >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.other = self.other.map(|i| moved(i, from, to));
+        self.show_tab(moved(self.active, from, to), window, cx);
+        self.save_session(cx);
     }
 
     fn new_query(&mut self, connection: Option<String>, sql: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,7 +536,7 @@ impl Shell {
             self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Connection(f) if f.read(cx).id == *id))
         });
         if let Some(index) = existing {
-            self.active = index;
+            self.activate(index);
             cx.notify();
             return;
         }
@@ -480,7 +575,7 @@ impl Shell {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         match self.tabs.iter().position(|t| matches!(t.kind, TabKind::Settings)) {
-            Some(index) => self.active = index,
+            Some(index) => self.activate(index),
             None => {
                 self.tabs.push(TabState { title: "Settings".into(), kind: TabKind::Settings, _events: Vec::new() });
                 self.active = self.tabs.len() - 1;
@@ -498,9 +593,7 @@ impl Shell {
             query.update(cx, |query, _| query.close());
         }
         self.tabs.remove(index);
-        if self.active >= index {
-            self.active -= 1;
-        }
+        (self.active, self.other) = after_close(self.active, self.other, index);
         self.focus.focus(window, cx);
         self.save_session(cx);
         cx.notify();
@@ -1260,6 +1353,8 @@ impl Shell {
             }
             Act::ImportWorkbench => self.import_workbench(cx),
             Act::CheckUpdate => self.check_update(cx),
+            Act::Split => self.toggle_split(window, cx),
+            Act::Logs => cx.open_with_system(&data::log_dir()),
             Act::Export(id, object) => self.export_table(id, object, window, cx),
         }
         cx.notify();
@@ -1287,6 +1382,8 @@ impl Shell {
             ("Switch light / dark theme".into(), Act::ToggleTheme),
             ("Import MySQL Workbench connections".into(), Act::ImportWorkbench),
             ("Check for updates".into(), Act::CheckUpdate),
+            ("Split view".into(), Act::Split),
+            ("Open logs folder".into(), Act::Logs),
         ];
         for profile in &self.store.connections {
             let (id, name) = (profile.id.clone(), &profile.name);
@@ -1411,6 +1508,25 @@ impl Shell {
             if i == 0 {
                 return shown;
             }
+            let dragged = DraggedTab { index: i, title: tab.title.clone().into() };
+            let shown = shown
+                // Or the title bar takes the drag and moves the window, and Windows treats the tab as
+                // caption, which reports no held button while the pointer moves.
+                .occlude()
+                // Occluding also hides the strip behind from the wheel.
+                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let mut offset = this.tab_scroll.offset();
+                    offset.x += delta.x + delta.y;
+                    this.tab_scroll.set_offset(offset);
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                .drag_over::<DraggedTab>(|tab, _, _, cx| tab.bg(cx.theme().sidebar_accent))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                    this.move_tab(dragged.index, i, window, cx);
+                }));
             shown.suffix(
                 Button::new(("close", i))
                     .icon(icon("close"))
@@ -1528,6 +1644,15 @@ impl Shell {
                     .small()
                     .tooltip("Command palette (Ctrl+K)")
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+            )
+            .child(
+                Button::new("split")
+                    .icon(icon("columns-2"))
+                    .ghost()
+                    .small()
+                    .selected(self.other.is_some())
+                    .tooltip("Split view (Ctrl+\\)")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
             )
             .child(
                 Button::new("inspector")
@@ -1764,10 +1889,10 @@ impl Shell {
             .p_2()
             .gap_1()
             .bg(cx.theme().sidebar)
-            .child(item("home", "Home", "house", self.active == 0, cx).on_click(cx.listener(|this, _, _, cx| {
-                this.active = 0;
-                cx.notify();
-            })))
+            .child(
+                item("home", "Home", "house", self.active == 0, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.show_tab(0, window, cx))),
+            )
             .child(
                 h_flex()
                     .pt_2()
@@ -1792,19 +1917,21 @@ impl Shell {
     }
 
     fn home(&self, cx: &mut Context<Self>) -> AnyElement {
-        let card = |id: SharedString, cx: &App| {
-            v_flex()
-                .id(ElementId::Name(id))
+        // Buttons, so that Tab reaches them and a screen reader names them.
+        let card = |id: SharedString, name: String, cx: &App| {
+            Button::new(ElementId::Name(id))
+                .accessibility_label(name)
+                .ghost()
                 .w(px(240.))
                 .h(px(116.))
                 .p_3()
-                .gap_1()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().muted)
                 .cursor_pointer()
         };
+        let body = || v_flex().size_full().gap_1();
         let muted = cx.theme().muted_foreground;
         // Recently used first, the rest in the order they were added.
         let mut ordered: Vec<&ConnectionProfile> = self.store.connections.iter().collect();
@@ -1826,7 +1953,10 @@ impl Shell {
                 Some(l) if l.error.is_some() => "Failed",
                 _ => "Not connected",
             };
-            card(format!("card-{id}").into(), cx)
+            let engine =
+                format!("{}{}", profile.engine.name(), if profile.engine.is_untested() { " (untested)" } else { "" });
+            let spoken = format!("{}, {engine}, {state}", profile.name);
+            let content = body()
                 .child(
                     h_flex()
                         .gap_2()
@@ -1834,23 +1964,24 @@ impl Shell {
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(profile.name.clone()))
                         .children(color_of(profile.color.as_deref()).map(|c| div().size_2().rounded_full().bg(rgb(c)))),
                 )
-                .child(div().flex_none().text_xs().text_color(muted).child(format!(
-                    "{}{}",
-                    profile.engine.name(),
-                    if profile.engine.is_untested() { " (untested)" } else { "" }
-                )))
+                .child(div().flex_none().text_xs().text_color(muted).child(engine))
                 .child(div().flex_none().text_xs().text_color(muted).truncate().child(place))
-                .child(div().flex_none().text_xs().child(state))
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .child(div().flex_none().text_xs().child(state));
+            card(format!("card-{id}").into(), spoken, cx).child(content).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.connect(id.clone(), cx);
                     this.new_query(Some(id.clone()), String::new(), window, cx);
-                }))
+                },
+            ))
         });
-        let new = card("card-new".into(), cx)
-            .items_center()
-            .justify_center()
-            .child(icon("plus").text_color(cx.theme().primary))
-            .child(div().text_sm().child("New connection"))
+        let new = card("card-new".into(), "New connection".into(), cx)
+            .child(
+                body()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("plus").text_color(cx.theme().primary))
+                    .child(div().text_sm().child("New connection")),
+            )
             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)));
         let cards = h_flex().flex_wrap().gap_3().children(connections.collect::<Vec<_>>()).child(new);
 
@@ -1864,7 +1995,8 @@ impl Shell {
                 counts.push_str(&format!("  ·  about {rows} rows"));
             }
             let id = database.connection.clone();
-            card(format!("db-{id}").into(), cx)
+            let spoken = format!("New query on {}, {counts}, {size}", database.name);
+            let content = body()
                 .child(
                     h_flex()
                         .gap_2()
@@ -1881,10 +2013,10 @@ impl Shell {
                         .bg(cx.theme().border)
                         .child(div().h_full().rounded_full().bg(cx.theme().primary).w(relative(share))),
                 )
-                .child(div().flex_none().text_xs().text_color(muted).child(size))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.new_query(Some(id.clone()), String::new(), window, cx)),
-                )
+                .child(div().flex_none().text_xs().text_color(muted).child(size));
+            card(format!("db-{id}").into(), spoken, cx).child(content).on_click(
+                cx.listener(move |this, _, window, cx| this.new_query(Some(id.clone()), String::new(), window, cx)),
+            )
         }));
 
         let row = |id: ElementId, cx: &App| {
@@ -1985,20 +2117,35 @@ impl Shell {
         let history = toggle("history", self.settings.history, |s| s.history = !s.history, cx);
         let mica = toggle("mica", self.settings.mica, |s| s.mica = !s.mica, cx);
         let swatch = |id: usize, color: Option<u32>, selected: bool, cx: &mut Context<Self>| {
-            div()
-                .id(("accent", id))
+            let label = color.map_or("Accent colour".into(), |c| format!("Accent colour #{c:06x}"));
+            Button::new(("accent", id))
+                .accessibility_label(label)
+                .aria_selected(selected)
+                .ghost()
                 .size_5()
-                .rounded_full()
+                .rounded(px(10.))
                 .border_2()
                 .border_color(if selected { cx.theme().foreground } else { cx.theme().border })
                 .when_some(color, |d, c| d.bg(rgb(c)))
-                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let value = color.map(|c| format!("#{c:06x}"));
                     this.accent.update(cx, |input, cx| input.set_value(value.clone().unwrap_or_default(), window, cx));
                     this.change_settings(cx, |s| s.accent = value);
                 }))
         };
+        let services = toggle("services", self.settings.services, |s| s.services = !s.services, cx);
+        let logs = Button::new("logs")
+            .label("Open logs folder")
+            .outline()
+            .small()
+            .on_click(|_, _, cx| {
+                let folder = data::log_dir();
+                // Explorer does nothing with a folder that is not there.
+                if std::fs::create_dir_all(&folder).is_ok() {
+                    cx.open_with_system(&folder);
+                }
+            })
+            .into_any_element();
         let chosen = self.settings.accent.as_deref().and_then(theme::parse_accent);
         let swatches: Vec<_> = theme::ACCENTS
             .iter()
@@ -2059,6 +2206,18 @@ impl Shell {
                         cx,
                     ))
                     .child(row("Query history", "Keeps the text of statements that ran.", history, cx))
+                    .child(row(
+                        "Service control",
+                        "Start and stop this computer's database services from Administration.",
+                        services,
+                        cx,
+                    ))
+                    .child(row(
+                        "Logs",
+                        "Window messages and crashes. No passwords; an error may quote a name or a value.",
+                        logs,
+                        cx,
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -2135,6 +2294,46 @@ impl Shell {
             body = body.child(div().text_color(muted).child("Select an object or a cell to see its details."));
         }
         div().id("inspector").size_full().overflow_y_scroll().border_l_1().border_color(cx.theme().border).child(body)
+    }
+
+    fn content(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        match &self.tabs[index].kind {
+            TabKind::Home => self.home(cx),
+            TabKind::Query(query) => query.clone().into_any_element(),
+            TabKind::Connection(form) => form.clone().into_any_element(),
+            TabKind::Settings => self.settings_page(cx),
+            TabKind::Tool { view, .. } => view.clone().into_any_element(),
+        }
+    }
+
+    /// The rounded panel of one tab. With two, pressing in the other one makes it the active one.
+    fn pane(&self, index: usize, split: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let border = if split && index == self.active { cx.theme().primary } else { cx.theme().border };
+        let side = if split && (index == self.active) == self.on_right { "pane-right" } else { "pane-left" };
+        div()
+            .id(side)
+            .size_full()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().colors.list)
+            .overflow_hidden()
+            .when(split, |pane| {
+                pane.capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    if this.active != index && index < this.tabs.len() {
+                        this.activate(index);
+                        // The keys leave the other pane now; a clicked control may take them next.
+                        this.focus.focus(window, cx);
+                        cx.defer_in(window, |this, window, cx| {
+                            if this.focus.is_focused(window) {
+                                this.show_tab(this.active, window, cx);
+                            }
+                        });
+                        cx.notify();
+                    }
+                }))
+            })
+            .child(self.content(index, cx))
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2248,21 +2447,22 @@ impl Render for Shell {
                 WindowBackgroundAppearance::Opaque
             });
         }
-        let content = match &self.tabs[self.active].kind {
-            TabKind::Home => self.home(cx),
-            TabKind::Query(query) => query.clone().into_any_element(),
-            TabKind::Connection(form) => form.clone().into_any_element(),
-            TabKind::Settings => self.settings_page(cx),
-            TabKind::Tool { view, .. } => view.clone().into_any_element(),
+        if self.message != self.logged {
+            self.logged.clone_from(&self.message);
+            if !self.message.is_empty() {
+                data::log(&self.message);
+            }
+        }
+        let main = match self.other.filter(|&i| i != self.active && i < self.tabs.len()) {
+            None => self.pane(self.active, false, cx).into_any_element(),
+            Some(other) => {
+                let (left, right) = if self.on_right { (other, self.active) } else { (self.active, other) };
+                h_resizable("split")
+                    .child(resizable_panel().child(self.pane(left, true, cx)))
+                    .child(resizable_panel().child(self.pane(right, true, cx)))
+                    .into_any_element()
+            }
         };
-        let main = div()
-            .size_full()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().colors.list)
-            .overflow_hidden()
-            .child(content);
         let body = h_resizable("body")
             .child(
                 resizable_panel()
@@ -2289,6 +2489,7 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Palette, window, cx| this.open_palette(window, cx)))
             .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.new_query(None, String::new(), window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.ask_close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.show_tab((this.active + 1) % this.tabs.len(), window, cx);
@@ -2307,5 +2508,29 @@ impl Render for Shell {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))
             .children(self.palette(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
+    use super::{after_close, moved};
+
+    #[test]
+    fn tab_positions_follow_moves_and_closes() {
+        for (from, to) in [(1, 3), (3, 1), (2, 2)] {
+            let mut tabs = vec!['h', 'a', 'b', 'c'];
+            let tab = tabs.remove(from);
+            tabs.insert(to, tab);
+            for (i, name) in ['h', 'a', 'b', 'c'].iter().enumerate() {
+                assert_eq!(tabs[moved(i, from, to)], *name, "{from} {to}");
+            }
+        }
+        assert_eq!(after_close(2, None, 2), (1, None));
+        assert_eq!(after_close(1, None, 3), (1, None));
+        // Tabs h a b c: closing a pane leaves the other one, wherever it moved to.
+        assert_eq!(after_close(1, Some(3), 1), (2, None));
+        assert_eq!(after_close(3, Some(1), 1), (2, None));
+        assert_eq!(after_close(3, Some(2), 1), (2, Some(1)));
     }
 }

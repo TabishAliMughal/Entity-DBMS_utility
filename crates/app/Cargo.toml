@@ -23,7 +23,7 @@ sqv-drivers = { version = "26.12.24", path = "../drivers" }
 sqv-drivers-extra = { version = "26.12.24", path = "../drivers-extra" }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync"] }
 toml = "0.9"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

@@ -1,5 +1,6 @@
 //! What the app keeps on disk, in `%APPDATA%\EntitySQLViewer` (`SQV_DATA_DIR` moves it).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,45 @@ pub fn known_hosts_file() -> PathBuf {
     dir().join("known_hosts")
 }
 
+pub fn log_dir() -> PathBuf {
+    dir().join("logs")
+}
+
+/// Adds a timed line to the log. A log that cannot be written is not worth stopping for.
+pub fn log(line: &str) {
+    let _ = log_to(&log_dir(), line);
+}
+
+/// shortcut: one older file of `LOG_LIMIT` is kept; add levels and rotation if more is logged.
+const LOG_LIMIT: u64 = 1_000_000;
+
+fn log_to(dir: &Path, line: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join("app.log");
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        std::fs::rename(&file, dir.join("app.old.log"))?;
+    }
+    let seconds = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+    let line = line.replace(['\r', '\n'], " ");
+    writeln!(std::fs::File::options().create(true).append(true).open(file)?, "{} {line}", utc(seconds))
+}
+
+/// `YYYY-MM-DD hh:mm:ssZ` of a Unix time.
+fn utc(seconds: u64) -> String {
+    let (day, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days to a civil date (H. Hinnant), counting years from March.
+    let z = day + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -30,6 +70,8 @@ pub struct Settings {
     pub sidebar: bool,
     pub history: bool,
     pub mica: bool,
+    /// Offer starting and stopping the database services of this computer.
+    pub services: bool,
     /// Folder of the Oracle Instant Client; empty: the app's folder, then PATH.
     pub oracle_client: String,
     /// `#rrggbb`; `None` follows the Windows accent colour.
@@ -45,6 +87,7 @@ impl Default for Settings {
             sidebar: true,
             history: true,
             mica: true,
+            services: false,
             oracle_client: String::new(),
             accent: None,
         }
@@ -161,6 +204,21 @@ fn save_to<T: Serialize>(file: &Path, value: &T) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_is_timed_one_line_each_and_rolls_over() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc(1_798_761_599), "2026-12-31 23:59:59Z");
+        assert_eq!(utc(1_835_395_200), "2028-02-29 00:00:00Z");
+        let dir = std::env::temp_dir().join(format!("sqv-log-{}", std::process::id()));
+        log_to(&dir, "one\ntwo").unwrap();
+        assert!(std::fs::read_to_string(dir.join("app.log")).unwrap().ends_with("Z one two\n"));
+        std::fs::write(dir.join("app.log"), vec![b'x'; 1_000_001]).unwrap();
+        log_to(&dir, "three").unwrap();
+        assert!(dir.join("app.old.log").exists());
+        assert!(std::fs::metadata(dir.join("app.log")).unwrap().len() < 100);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_session_round_trips_and_history_skips_passwords() {
