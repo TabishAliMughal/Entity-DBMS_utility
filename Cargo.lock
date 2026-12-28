@@ -8059,7 +8059,7 @@ dependencies = [
 
 [[package]]
 name = "sqv-app"
-version = "26.12.24"
+version = "26.12.28"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -8081,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "sqv-core"
-version = "26.12.24"
+version = "26.12.28"
 dependencies = [
  "async-trait",
  "csv",
@@ -8101,7 +8101,7 @@ dependencies = [
 
 [[package]]
 name = "sqv-drivers"
-version = "26.12.24"
+version = "26.12.28"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -8126,7 +8126,7 @@ dependencies = [
 
 [[package]]
 name = "sqv-drivers-extra"
-version = "26.12.24"
+version = "26.12.28"
 dependencies = [
  "async-stream",
  "async-trait",

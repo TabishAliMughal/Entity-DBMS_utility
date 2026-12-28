@@ -219,6 +219,9 @@ impl MsSqlDriver {
     /// `config` holds the address, login, database and encryption; `host` is the name the user gave.
     pub async fn connect(mut config: Config, host: &str, timeout: Duration) -> Result<Self> {
         config.application_name("Entity SQL Viewer");
+        // The library gives up on any answer after 30 s, which ends long statements and slow
+        // catalog reads; Cancel and the app's own connect limit cover that here.
+        config.command_timeout(None);
         let first = open(&config, timeout).await?;
         let mut driver = Self { config, idle: Mutex::new(vec![first]), timeout, engine: Engine::SqlServer };
         let edition = driver.fetch("SELECT CAST(SERVERPROPERTY('EngineEdition') AS int)").await?;
@@ -238,7 +241,8 @@ impl MsSqlDriver {
         loop {
             let Some(mut conn) = self.idle().pop() else { return open(&self.config, self.timeout).await };
             // The server may have dropped an idle connection; a dead one is discarded here.
-            if fetch_on(&mut conn, "SELECT 1").await.is_ok() {
+            let alive = tokio::time::timeout(self.timeout, fetch_on(&mut conn, "SELECT 1")).await;
+            if matches!(alive, Ok(Ok(_))) {
                 return Ok(conn);
             }
         }
