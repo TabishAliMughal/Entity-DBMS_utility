@@ -9,6 +9,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use crate::badge::badge;
 use sqv_core::url::{ParsedUrl, parse_url};
 use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, HttpTarget, SshTunnel, Target, TlsMode};
 use sqv_drivers::{Secrets, store, trust_host_key};
@@ -472,8 +474,9 @@ impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let engine_kind = kind(self.engine);
         let engines = h_flex().flex_wrap().gap_1().children(ENGINES.map(|(engine, label, port)| {
-            Button::new(label).label(label).outline().small().selected(self.engine == engine).on_click(cx.listener(
-                move |this, _, window, cx| {
+            let mark = badge(SharedString::from(format!("pick-{label}")), engine, true, false, cx);
+            Button::new(label).label(label).child(mark).outline().small().selected(self.engine == engine).on_click(
+                cx.listener(move |this, _, window, cx| {
                     // Follows the engine unless the user typed another port.
                     let typed = Self::text(&this.port, cx);
                     if port > 0 && ENGINES.iter().any(|(_, _, p)| typed == p.to_string()) {
@@ -481,8 +484,8 @@ impl Render for ConnectionForm {
                     }
                     this.engine = engine;
                     cx.notify();
-                },
-            ))
+                }),
+            )
         }));
         let colors = h_flex().gap_2().children(std::iter::once(None).chain(COLORS.map(Some)).map(|color| {
             let name = color.map(|c| c.0.to_owned());

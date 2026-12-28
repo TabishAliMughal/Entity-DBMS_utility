@@ -21,7 +21,7 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sqv_core::transfer::{InsertTarget, TextOptions, export};
 use sqv_core::{
-    Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, QueryOpts, Schema, SchemaChange, Scope, Table,
+    Catalog, ConnectionProfile, Dialect, Engine, ObjectKind, ObjectRef, QueryOpts, Schema, SchemaChange, Scope, Table,
     TableAction, Target, ddl,
 };
 use sqv_drivers::store::{self, Store};
@@ -29,6 +29,7 @@ use sqv_drivers::{Connection, Secrets, schemas, update};
 use sqv_drivers_extra::{connect, set_oracle_client_dir};
 
 use crate::admin_tab::AdminTab;
+use crate::badge::badge;
 use crate::charts::Charts;
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
 use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
@@ -206,6 +207,14 @@ enum Tool {
     Import,
     Search,
     Compare,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Active,
+    Connecting,
+    Failed,
+    Inactive,
 }
 
 /// What waits for open transactions to be ended.
@@ -437,6 +446,15 @@ impl Shell {
     fn profile(&self, id: &str) -> Option<&ConnectionProfile> {
         let (id, _) = objects::split(id);
         self.store.connections.iter().find(|p| p.id == id)
+    }
+
+    fn state(&self, id: &str) -> State {
+        match self.live.get(id) {
+            Some(l) if l.busy => State::Connecting,
+            Some(l) if l.connection.is_some() => State::Active,
+            Some(l) if l.error.is_some() => State::Failed,
+            _ => State::Inactive,
+        }
     }
 
     /// The connection of the active query tab, or of the inspected object.
@@ -1897,6 +1915,19 @@ impl Shell {
             .map(|(id, _)| id.clone())
             .collect();
 
+        // The engine and state behind every connection and database row.
+        let states: HashMap<String, (Engine, State)> = nodes
+            .values()
+            .filter_map(|node| match node {
+                Node::Connection(id) | Node::Database { connection: id, .. } => {
+                    Some((id.clone(), (self.profile(id)?.engine, self.state(id))))
+                }
+                _ => None,
+            })
+            .collect();
+        let contrast = self.system.contrast.is_some();
+        let busy: Vec<String> = self.live.iter().filter(|(_, l)| l.busy).map(|(id, _)| id.clone()).collect();
+
         let rows = {
             let (nodes, shell, connected) = (nodes.clone(), shell.clone(), connected.clone());
             move |ix: usize, entry: &tree::TreeEntry, _: bool, _: &mut Window, cx: &mut App| {
@@ -1922,6 +1953,46 @@ impl Shell {
                     .is_folder()
                     .then(|| icon(if entry.is_expanded() { "chevron-down" } else { "chevron-right" }).xsmall());
                 let shell = shell.clone();
+                let row = match &node {
+                    Some(Node::Connection(id) | Node::Database { connection: id, .. }) => states.get(id),
+                    _ => None,
+                }
+                .copied();
+                let inactive = row.is_some_and(|(_, state)| state != State::Active);
+                let dot = row.map(|(_, state)| {
+                    let theme = cx.theme();
+                    let dot = div().size_2().flex_none().rounded_full();
+                    match state {
+                        State::Active => dot.bg(theme.success),
+                        State::Connecting => dot.bg(theme.warning),
+                        State::Failed => dot.bg(theme.danger),
+                        State::Inactive => dot.border_1().border_color(theme.muted_foreground),
+                    }
+                });
+                // Connections are opened and closed where they are listed.
+                let power = match &node {
+                    Some(Node::Connection(id)) => {
+                        let off = row.is_none_or(|(_, s)| matches!(s, State::Inactive | State::Failed));
+                        let (id, shell) = (id.clone(), shell.clone());
+                        Some(
+                            Button::new(SharedString::from(format!("power-{id}")))
+                                .icon(icon(if off { "plug" } else { "unplug" }))
+                                .ghost()
+                                .xsmall()
+                                .tooltip(if off { "Connect" } else { "Disconnect" })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let act = if off { Act::Connect(id.clone()) } else { Act::Disconnect(id.clone()) };
+                                    shell.update(cx, |this, cx| this.run_act(act, window, cx));
+                                }),
+                        )
+                    }
+                    _ => None,
+                };
+                let mark = row.map(|(engine, state)| {
+                    let id = SharedString::from(format!("engine-{id}"));
+                    badge(id, engine, state == State::Active, contrast, cx)
+                });
                 ListItem::new(ix)
                     .py_0()
                     .h(px(28.))
@@ -1932,9 +2003,19 @@ impl Shell {
                             .w_full()
                             .text_sm()
                             .child(div().w_3().flex_none().children(chevron))
-                            .child(icon(name).xsmall().text_color(cx.theme().primary))
+                            .child(icon(name).xsmall().text_color(if inactive {
+                                cx.theme().muted_foreground
+                            } else {
+                                cx.theme().primary
+                            }))
+                            .children(dot)
                             .children(colors.get(&id).map(|c| div().size_2().flex_none().rounded_full().bg(rgb(*c))))
-                            .child(div().truncate().child(item.label.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .when(inactive, |d| d.text_color(cx.theme().muted_foreground))
+                                    .child(item.label.clone()),
+                            )
                             .child(div().flex_1())
                             .child(
                                 div()
@@ -1944,7 +2025,9 @@ impl Shell {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(details.get(&id).cloned().unwrap_or_default()),
-                            ),
+                            )
+                            .children(power)
+                            .children(mark),
                     )
                     .on_click(move |event: &ClickEvent, window, cx| {
                         let double = event.click_count() == 2;
@@ -1994,6 +2077,8 @@ impl Shell {
                                 (*label, Act::Tool(*tool, id.clone(), schema.clone(), String::new()))
                             }));
                         }
+                    } else if busy.contains(id) {
+                        entries.push(("Cancel connecting", Act::Disconnect(id.clone())));
                     } else {
                         entries.push(("Connect", Act::Connect(id.clone())));
                     }
@@ -2183,7 +2268,13 @@ impl Shell {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(icon("database").small().text_color(cx.theme().primary))
+                        .child(badge(
+                            SharedString::from(format!("home-engine-{id}")),
+                            profile.engine,
+                            state == "Connected",
+                            self.system.contrast.is_some(),
+                            cx,
+                        ))
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(profile.name.clone()))
                         .children(color_of(profile.color.as_deref()).map(|c| div().size_2().rounded_full().bg(rgb(c)))),
                 )

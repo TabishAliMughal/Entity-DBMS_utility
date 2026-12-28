@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin_tab;
+mod badge;
 mod charts;
 mod complete;
 mod config_file;
