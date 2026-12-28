@@ -73,6 +73,9 @@ pub struct QueryTab {
     connection: Option<Arc<Connection>>,
     dialect: Dialect,
     read_only: bool,
+    production: bool,
+    /// Statements waiting for the user to confirm them, and why.
+    confirm: Option<(Vec<(usize, String)>, &'static str)>,
     pub editor: Entity<EditorState>,
     table: Entity<TableState<Grid>>,
     filter: Entity<InputState>,
@@ -151,6 +154,8 @@ impl QueryTab {
             connection: None,
             dialect: Dialect::Ansi,
             read_only: false,
+            production: false,
+            confirm: None,
             editor,
             table,
             filter,
@@ -173,7 +178,14 @@ impl QueryTab {
     }
 
     /// Binds the tab to a connection, or unbinds it with `None`.
-    pub fn connect(&mut self, connection: Option<(Arc<Connection>, Dialect, bool)>, row_limit: usize, slot: Slot) {
+    pub fn connect(
+        &mut self,
+        connection: Option<(Arc<Connection>, Dialect, bool)>,
+        production: bool,
+        row_limit: usize,
+        slot: Slot,
+    ) {
+        self.production = production;
         self.row_limit = row_limit;
         self.slot = slot;
         let (connection, dialect, read_only) = match connection {
@@ -327,6 +339,54 @@ impl QueryTab {
 
     /// Runs statements, each with the editor line it starts on.
     fn start(&mut self, statements: Vec<(usize, String)>, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.explaining {
+            return;
+        }
+        match statements.iter().find_map(|(_, s)| sql::risk(s, self.production)) {
+            Some(why) if self.connection.is_some() => {
+                self.confirm = Some((statements, why));
+                cx.notify();
+            }
+            _ => self.execute(statements, cx),
+        }
+    }
+
+    /// The strip asking before a statement that reaches far.
+    fn confirmation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (statements, why) = self.confirm.as_ref()?;
+        let shown: String = statements.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("; ");
+        let shown: String = shown.chars().take(160).collect();
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .items_center()
+                .bg(cx.theme().danger.opacity(0.18))
+                .border_b_1()
+                .border_color(cx.theme().danger)
+                .text_sm()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Run this?"))
+                .child(v_flex().flex_1().min_w_0().child(*why).child(div().truncate().text_xs().child(shown)))
+                .child(Button::new("confirm-run").label("Run anyway").danger().xsmall().on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some((statements, _)) = this.confirm.take() {
+                            this.execute(statements, cx);
+                        }
+                    },
+                )))
+                .child(Button::new("confirm-cancel").label("Cancel").outline().xsmall().on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.confirm = None;
+                        cx.notify();
+                    },
+                ))),
+        )
+    }
+
+    fn execute(&mut self, statements: Vec<(usize, String)>, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.running.is_some() || self.explaining || statements.is_empty() {
             return;
         }
@@ -1040,6 +1100,7 @@ impl Render for QueryTab {
                 }
             }))
             .child(self.toolbar(cx))
+            .children(self.confirmation(cx))
             .children(self.in_transaction().then(|| {
                 let this = cx.entity();
                 let other = this.clone();

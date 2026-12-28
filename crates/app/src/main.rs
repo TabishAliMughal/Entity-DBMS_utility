@@ -2,6 +2,7 @@
 
 mod admin_tab;
 mod badge;
+mod change;
 mod charts;
 mod complete;
 mod config_file;

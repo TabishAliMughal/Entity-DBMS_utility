@@ -320,3 +320,26 @@ pub async fn grid_save(driver: &dyn Driver) {
     session.finish().await.unwrap();
     driver.execute("DROP TABLE sqv_grid").await.unwrap();
 }
+
+/// The object tree's create, rename, truncate and drop, run for real on a table of its own.
+pub async fn tree_actions(driver: &dyn Driver, schema: Option<&str>) {
+    use sqv_core::actions::{Action, Object, statement};
+    let d = driver.kind().dialect();
+    let run = async |action, object, name: &str, new: &str| {
+        let sql = statement(d, action, object, schema, name, new).unwrap();
+        driver.execute(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    for name in ["sqv_tree", "sqv_tree2"] {
+        let _ = driver.execute(&format!("DROP TABLE {}", d.qualify(schema, name))).await;
+    }
+    driver.execute(&format!("CREATE TABLE {} (id int)", d.qualify(schema, "sqv_tree"))).await.unwrap();
+    run(Action::Truncate, Object::Table, "sqv_tree", "").await;
+    run(Action::Rename, Object::Table, "sqv_tree", "sqv_tree2").await;
+    run(Action::Drop, Object::Table, "sqv_tree2", "").await;
+    if statement(d, Action::Create, Object::Schema, None, "sqv_tree_schema", "").is_ok() {
+        for (action, sql_name) in [(Action::Create, "sqv_tree_schema"), (Action::Drop, "sqv_tree_schema")] {
+            let sql = statement(d, action, Object::Schema, None, sql_name, "").unwrap();
+            driver.execute(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+}

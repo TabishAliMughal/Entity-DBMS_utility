@@ -90,6 +90,7 @@ pub struct ConnectionForm {
     tls: TlsMode,
     ssh: bool,
     read_only: bool,
+    production: bool,
     color: Option<String>,
     /// Kept as they were: the form has no fields for them.
     original: Option<ConnectionProfile>,
@@ -173,6 +174,7 @@ impl ConnectionForm {
             tls: host.tls,
             ssh: ssh.is_some(),
             read_only: profile.as_ref().is_some_and(|p| p.read_only),
+            production: profile.as_ref().is_some_and(|p| p.production),
             color: profile.as_ref().and_then(|p| p.color.clone()),
             name: input(profile.as_ref().map(|p| p.name.clone()).unwrap_or_default(), "My database", false),
             file: input(file, "Path of the database file", false),
@@ -345,6 +347,7 @@ impl ConnectionForm {
             group: optional(&self.group),
             color: self.color.clone(),
             read_only: self.read_only,
+            production: self.production,
             timeout_secs: text(&self.timeout)
                 .parse()
                 .ok()
@@ -531,6 +534,17 @@ impl Render for ConnectionForm {
                         cx.notify();
                     },
                 )),
+                cx,
+            ))
+            .child(field(
+                "",
+                Checkbox::new("production")
+                    .label("Production (confirm statements that remove things)")
+                    .checked(self.production)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.production = *checked;
+                        cx.notify();
+                    })),
                 cx,
             ));
 

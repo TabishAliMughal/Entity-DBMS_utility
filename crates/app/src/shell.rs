@@ -19,10 +19,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use sqv_core::actions::{Action, Object};
 use sqv_core::transfer::{InsertTarget, TextOptions, export};
 use sqv_core::{
-    Catalog, ConnectionProfile, Dialect, Engine, ObjectKind, ObjectRef, QueryOpts, Schema, SchemaChange, Scope, Table,
-    TableAction, Target, ddl,
+    Catalog, ConnectionProfile, Dialect, Engine, ObjectKind, ObjectRef, QueryOpts, Schema, Scope, Table, Target,
 };
 use sqv_drivers::store::{self, Store};
 use sqv_drivers::{Connection, Secrets, schemas, update};
@@ -30,6 +30,7 @@ use sqv_drivers_extra::{connect, set_oracle_client_dir};
 
 use crate::admin_tab::AdminTab;
 use crate::badge::badge;
+use crate::change::{Change, ChangeDialog, ChangeEvent};
 use crate::charts::Charts;
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
 use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
@@ -192,6 +193,7 @@ enum Act {
     CheckUpdate,
     Split,
     Logs,
+    Change(Change),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +257,7 @@ pub struct Shell {
     trail: Vec<(String, ObjectRef)>,
     trail_at: usize,
     palette: Option<OpenPalette>,
+    change: Option<(Entity<ChangeDialog>, Subscription)>,
     history: History,
     snippets: Snippets,
     recent: Recent,
@@ -350,6 +353,7 @@ impl Shell {
             trail: Vec::new(),
             trail_at: 0,
             palette: None,
+            change: None,
             queries: 0,
             message,
             focus: cx.focus_handle(),
@@ -572,6 +576,8 @@ impl Shell {
             let connection = self.live.get(&id)?.connection.clone()?;
             Some((connection, profile.engine.dialect(), profile.read_only))
         });
+        let production = query.read(cx).connection_id.as_ref().and_then(|id| self.profile(id));
+        let production = production.is_some_and(|p| p.production);
         let limit = self.settings.row_limit;
         let slot = query.read(cx).connection_id.as_ref().and_then(|id| self.transactions.get(id)).cloned();
         let slot = slot.unwrap_or_default();
@@ -582,7 +588,7 @@ impl Shell {
             .and_then(|id| Some(self.live.get(id)?.catalog.clone()))
             .unwrap_or_default();
         query.update(cx, |query, cx| {
-            query.connect(bound, limit, slot);
+            query.connect(bound, production, limit, slot);
             query.complete_with(catalog, cx);
             cx.notify();
         });
@@ -1466,34 +1472,6 @@ impl Shell {
         .detach();
     }
 
-    /// Writes the statement for a change to a table; the user reads it and runs it.
-    fn script_change(
-        &mut self,
-        id: String,
-        object: ObjectRef,
-        rename: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(dialect) = self.profile(&id).map(|p| p.engine.dialect()) else { return };
-        let name = dialect.qualify(object.schema.as_deref(), &object.name);
-        let sql = if rename {
-            let Some(table) = self.table_of(&id, &object).cloned() else { return };
-            let new = format!("{}_renamed", table.name);
-            let change =
-                SchemaChange::AlterTable { table: Box::new(table), actions: vec![TableAction::RenameTable(new)] };
-            match ddl::render(dialect, &change) {
-                Ok(statements) => statements.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n"),
-                Err(e) => format!("-- {e}"),
-            }
-        } else if matches!(dialect, Dialect::Sqlite) {
-            format!("DELETE FROM {name};")
-        } else {
-            format!("TRUNCATE TABLE {name};")
-        };
-        self.new_query(Some(id), sql, window, cx);
-    }
-
     fn run_act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = |this: &Self, id: &str| this.profile(id).map_or(Dialect::Ansi, |p| p.engine.dialect());
         match act {
@@ -1574,6 +1552,7 @@ impl Shell {
             Act::CheckUpdate => self.check_update(cx),
             Act::Split => self.toggle_split(window, cx),
             Act::Logs => cx.open_with_system(&data::log_dir()),
+            Act::Change(change) => self.open_change(change, window, cx),
             Act::Export(id, object) => self.export_table(id, object, window, cx),
         }
         cx.notify();
@@ -1601,6 +1580,58 @@ impl Shell {
             apply_theme(&self.settings, &system, cx);
             cx.notify();
         }
+    }
+
+    // Changes from the object tree
+
+    fn open_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.tool_ctx(&change.connection) else { return };
+        let production = self.profile(&change.connection).is_some_and(|p| p.production);
+        let dialog = cx.new(|cx| ChangeDialog::new(ctx, change, production, window, cx));
+        let events = cx.subscribe_in(&dialog, window, |this, dialog, event: &ChangeEvent, window, cx| {
+            let (id, object) = (dialog.read(cx).connection().to_owned(), dialog.read(cx).object());
+            this.change = None;
+            this.focus.focus(window, cx);
+            match event {
+                ChangeEvent::Close => {}
+                ChangeEvent::Script(sql) => this.new_query(Some(id), sql.clone(), window, cx),
+                // The list of databases is read when connecting.
+                ChangeEvent::Done if object == Object::Database => {
+                    let base = objects::split(&id).0.to_owned();
+                    this.disconnect(&base, cx);
+                    this.connect(base, cx);
+                }
+                ChangeEvent::Done => this.load_catalog(id, cx),
+            }
+            cx.notify();
+        });
+        self.change = Some((dialog, events));
+    }
+
+    fn change_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (dialog, _) = self.change.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(120.))
+                .bg(hsla(0., 0., 0., if self.system.contrast.is_some() { 0. } else { 0.28 }))
+                .child(
+                    div()
+                        .rounded(px(10.))
+                        .shadow_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .child(dialog.clone()),
+                ),
+        )
     }
 
     // Command palette
@@ -2067,6 +2098,20 @@ impl Shell {
         let defaults: HashMap<String, String> =
             connected.iter().filter_map(|id| Some((id.clone(), self.default_schema(id)?))).collect();
         let menu_shell = shell.clone();
+        // What may be changed, per connection: engine and whether it writes.
+        let writable: HashMap<String, Dialect> = connected
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.profile(id).filter(|p| !p.read_only)?.engine.dialect())))
+            .collect();
+        let procedures: HashSet<(String, String, String)> = self
+            .live
+            .iter()
+            .flat_map(|(id, l)| {
+                l.catalog.schemas.iter().flat_map(move |s| {
+                    s.routines.iter().filter(|r| !r.function).map(move |r| (id.clone(), s.name.clone(), r.name.clone()))
+                })
+            })
+            .collect();
         let objects = tree::tree(&self.tree, rows).context_menu(move |_, entry, mut menu, _, _| {
             let id = entry.item().id.to_string();
             let mut entries: Vec<(&str, Act)> = Vec::new();
@@ -2141,6 +2186,61 @@ impl Shell {
                     cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
                 }));
             }
+            let change = |connection: &String, action, object, schema: Option<String>, name: &str| {
+                Act::Change(Change { connection: connection.clone(), action, object, schema, name: name.to_owned() })
+            };
+            match nodes.get(&id) {
+                Some(Node::Connection(id)) => {
+                    if let Some(&d) = writable.get(id) {
+                        if matches!(d, Dialect::Postgres | Dialect::Redshift | Dialect::MsSql | Dialect::DuckDb) {
+                            entries.push(("New schema…", change(id, Action::Create, Object::Schema, None, "")));
+                        }
+                        if !matches!(d, Dialect::Sqlite | Dialect::DuckDb | Dialect::Oracle | Dialect::Ansi) {
+                            entries.push(("New database…", change(id, Action::Create, Object::Database, None, "")));
+                        }
+                    }
+                }
+                Some(Node::Database { connection, access: true }) => {
+                    // A database can only be dropped from a session in another one.
+                    if let (base, Some(name)) = objects::split(connection)
+                        && writable.contains_key(base)
+                    {
+                        let base = base.to_owned();
+                        entries.push(("Drop database…", change(&base, Action::Drop, Object::Database, None, name)));
+                    }
+                }
+                Some(Node::Schema { connection, name, .. }) if writable.contains_key(connection) => {
+                    // In MySQL a schema is a database.
+                    let object = if writable[connection] == Dialect::MySql { Object::Database } else { Object::Schema };
+                    if writable[connection] != Dialect::Sqlite {
+                        entries.push(("Drop schema…", change(connection, Action::Drop, object, None, name)));
+                    }
+                }
+                Some(Node::Object { connection, object }) if writable.contains_key(connection) => {
+                    let schema = object.schema.clone().unwrap_or_default();
+                    let kind = match object.kind {
+                        ObjectKind::Table => Some(Object::Table),
+                        ObjectKind::View => Some(Object::View),
+                        ObjectKind::Sequence => Some(Object::Sequence),
+                        ObjectKind::Routine => {
+                            let key = (connection.clone(), schema, object.name.clone());
+                            Some(if procedures.contains(&key) { Object::Procedure } else { Object::Function })
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let entry = |action| change(connection, action, kind, object.schema.clone(), &object.name);
+                        if matches!(kind, Object::Table | Object::View | Object::Sequence) {
+                            entries.push(("Rename…", entry(Action::Rename)));
+                        }
+                        if kind == Object::Table {
+                            entries.push(("Truncate…", entry(Action::Truncate)));
+                        }
+                        entries.push(("Drop…", entry(Action::Drop)));
+                    }
+                }
+                _ => {}
+            }
             for (label, act) in entries {
                 let shell = menu_shell.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
@@ -2157,16 +2257,6 @@ impl Shell {
                     let act = Act::Export(connection_id.clone(), table.clone());
                     shell.update(cx, |this, cx| this.run_act(act, window, cx));
                 }));
-                if object.kind == ObjectKind::Table {
-                    menu = menu.separator();
-                    for (label, rename) in [("Script as RENAME", true), ("Script as TRUNCATE", false)] {
-                        let (shell, id, table) = (menu_shell.clone(), connection.clone(), object.clone());
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            let (id, table) = (id.clone(), table.clone());
-                            shell.update(cx, |this, cx| this.script_change(id, table, rename, window, cx));
-                        }));
-                    }
-                }
                 let shell = menu_shell.clone();
                 let (connection, object) = (connection.clone(), object.clone());
                 menu = menu.separator().item(PopupMenuItem::new("Script as DROP").on_click(move |_, window, cx| {
@@ -2853,6 +2943,7 @@ impl Render for Shell {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))
             .children(self.palette(cx))
+            .children(self.change_dialog(cx))
     }
 }
 

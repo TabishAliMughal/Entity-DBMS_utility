@@ -17,6 +17,9 @@ pub struct ConnectionProfile {
     pub color: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// Statements that remove things are confirmed before they run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub production: bool,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u32,
     pub target: Target,
@@ -132,6 +135,7 @@ mod tests {
             group: None,
             color: None,
             read_only: false,
+            production: false,
             timeout_secs: 15,
             target,
         }

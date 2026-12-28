@@ -21,6 +21,7 @@ async fn open() -> Option<Connection> {
         group: None,
         color: None,
         read_only: false,
+        production: false,
         timeout_secs: 60,
         target: Target::Host(HostTarget {
             host: host.into(),
@@ -54,6 +55,7 @@ async fn open_as(user: &str, password: &str) -> Connection {
         group: None,
         color: None,
         read_only: false,
+        production: false,
         timeout_secs: 60,
         target: Target::Host(target),
     };
@@ -136,6 +138,7 @@ async fn server() {
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
     common::bound_edits(db).await;
     common::grid_save(db).await;
+    common::tree_actions(db, None).await;
     common::designer(db, Some("dbo")).await;
     let count = "dbo.department";
     // With Windows sign-in (no user named) the server is a real one: no logins are made on it.

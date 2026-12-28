@@ -52,6 +52,7 @@ pub fn parse(xml: &str) -> Result<Vec<ConnectionProfile>, String> {
             group: Some("MySQL Workbench".into()),
             color: None,
             read_only: false,
+            production: false,
             timeout_secs: 15,
             target: Target::Host(HostTarget {
                 port: value("port").and_then(|p| p.parse().ok()).unwrap_or(3306),

@@ -117,6 +117,7 @@ async fn sql_server() {
         group: None,
         color: None,
         read_only: false,
+        production: false,
         timeout_secs: 60,
         target: Target::Host(HostTarget {
             host: host.into(),

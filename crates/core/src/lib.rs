@@ -1,5 +1,6 @@
 //! Engine-neutral models, the `Driver` trait and SQL helpers. No UI and no network code.
 
+pub mod actions;
 pub mod conformance;
 pub mod ddl;
 pub mod diagram;

@@ -111,6 +111,7 @@ async fn server() {
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
     common::bound_edits(&db).await;
     common::grid_save(&db).await;
+    common::tree_actions(&db, None).await;
     common::designer(&db, Some("public")).await;
     common::user_sign_in(&db, "public", "public.department", async |user, password| {
         let url = std::env::var("SQV_PG_URL").unwrap();

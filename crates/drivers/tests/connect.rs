@@ -141,6 +141,7 @@ fn profile(engine: Engine, target: Target) -> ConnectionProfile {
         group: None,
         color: None,
         read_only: false,
+        production: false,
         timeout_secs: 20,
         target,
     }
