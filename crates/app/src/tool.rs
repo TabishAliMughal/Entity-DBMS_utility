@@ -143,7 +143,7 @@ pub fn script(statements: &[String]) -> String {
 pub type DataView = Entity<TableState<Grid>>;
 
 pub fn data_view<V>(window: &mut Window, cx: &mut Context<V>) -> DataView {
-    cx.new(|cx| TableState::new(Grid::default(), window, cx).cell_selectable(true).col_movable(false))
+    cx.new(|cx| TableState::new(Grid::default(), window, cx).cell_selectable(true).row_header(false).col_movable(false))
 }
 
 pub fn show<V>(view: &DataView, data: &DataSet, cx: &mut Context<V>) {
@@ -166,7 +166,7 @@ pub fn grid(view: &DataView) -> Div {
             }
         }
     };
-    let cell = copy(view, |g, r, c| g.value(r, c).and_then(plain));
+    let cell = copy(view, |g, r, c| g.value(r, Grid::data_column(c)?).and_then(plain));
     let row = copy(view, |g, r, _| g.row_tsv(r));
     let json = copy(view, |g, r, _| g.row_json(r));
     let insert = copy(view, |g, r, _| g.row_insert(r, Dialect::Ansi));

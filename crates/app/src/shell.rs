@@ -41,8 +41,8 @@ use crate::grid::CopyCell;
 use crate::object_editor::{Kind, ObjectEditor};
 use crate::objects::{self, Node};
 use crate::query::{
-    FormatSql, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, ToggleComment, format_of,
-    home,
+    FormatSql, LIMITS, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, ToggleComment,
+    format_of, home, limit_name,
 };
 use crate::structure::Structure;
 use crate::system::{self, System};
@@ -482,6 +482,10 @@ impl Shell {
         let events = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
             cx.subscribe(&query, |this, query, event: &QueryEvent, cx| match event {
+                QueryEvent::Limit(limit) => {
+                    let limit = *limit;
+                    this.change_settings(cx, |s| s.row_limit = limit);
+                }
                 QueryEvent::Named(name) => {
                     let tab = this.tabs.iter_mut().find(|t| matches!(&t.kind, TabKind::Query(q) if *q == query));
                     if let Some(tab) = tab {
@@ -2485,9 +2489,9 @@ impl Shell {
             .into_any_element();
         let limits = h_flex()
             .gap_1()
-            .children([200_usize, 1000, 10_000, 100_000].map(|limit| {
+            .children(LIMITS.map(|limit| {
                 Button::new(("limit", limit))
-                    .label(limit.to_string())
+                    .label(limit_name(limit))
                     .outline()
                     .small()
                     .selected(self.settings.row_limit == limit)
@@ -2512,7 +2516,7 @@ impl Shell {
                         cx,
                     ))
                     .child(row("Accent colour", "Selection, icons and primary buttons.", accent, cx))
-                    .child(row("Row limit", "Rows a result keeps in the grid.", limits, cx))
+                    .child(row("Row limit", "Rows kept of a statement that has no LIMIT of its own.", limits, cx))
                     .child(row(
                         "Oracle client folder",
                         "Instant Client; empty uses the app folder, then PATH. Restart after a successful load.",

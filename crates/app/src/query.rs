@@ -6,6 +6,8 @@ use std::time::Instant;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::Diagnostic;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, resizable_panel, v_flex, v_resizable,
@@ -20,7 +22,7 @@ use sqv_drivers::Connection;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::complete::Completions;
-use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid};
+use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid, ReloadResult};
 use crate::tx::{self, Slot, Tx};
 use crate::{icon, plan, rt};
 
@@ -31,6 +33,8 @@ pub enum QueryEvent {
     Ran(Vec<String>),
     /// The script was opened from or saved to a file of this name.
     Named(String),
+    /// The row limit was chosen in the toolbar; 0 is none.
+    Limit(usize),
     /// A statement may have changed the schema.
     SchemaChanged(String),
 }
@@ -98,7 +102,11 @@ impl EventEmitter<QueryEvent> for QueryTab {}
 impl QueryTab {
     pub fn new(connection_id: Option<String>, text: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").searchable(true).default_value(text));
-        let table = cx.new(|cx| TableState::new(Grid::default(), window, cx).cell_selectable(true).col_movable(false));
+        let table = cx.new(|cx| {
+            let mut grid = Grid::default();
+            grid.reloadable = true;
+            TableState::new(grid, window, cx).cell_selectable(true).row_header(false).col_movable(false)
+        });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter rows"));
         let events = vec![
             cx.subscribe_in(&filter, window, |this, filter, event: &InputEvent, _, cx| {
@@ -112,6 +120,11 @@ impl QueryTab {
             }),
             cx.subscribe_in(&table, window, |this, table, event: &TableEvent, _, cx| {
                 if let TableEvent::SelectCell(row, column) | TableEvent::RightClickedCell(row, column) = *event {
+                    // The row number selects the whole row.
+                    let Some(column) = Grid::data_column(column) else {
+                        table.update(cx, |table, cx| table.set_selected_row(row, cx));
+                        return;
+                    };
                     let grid = table.read(cx).delegate();
                     this.selected = grid.data.columns.get(column).map(|c| Selected {
                         column: c.name.clone(),
@@ -344,7 +357,8 @@ impl QueryTab {
         // The connection has one transaction; while it is open every tab works in it.
         let shared = tx::current(&self.slot).unwrap_or_else(|| self.session.clone());
         let slot = self.slot.clone();
-        let (autocommit, limit) = (self.autocommit, self.row_limit.max(1));
+        let autocommit = self.autocommit;
+        let limit = if self.row_limit == 0 { usize::MAX } else { self.row_limit };
         let dialect = self.dialect;
         let started = Instant::now();
         let (progress, mut steps) = tokio::sync::mpsc::unbounded_channel();
@@ -381,6 +395,8 @@ impl QueryTab {
                 }
                 let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
                 let _ = progress.send(Progress::Statement(statement.clone()));
+                // A statement that asks for a number of rows itself gets them.
+                let limit = if sql::has_limit(&statement) { usize::MAX } else { limit };
                 match run_one(session.as_mut(), &statement, opts, limit, &progress).await {
                     Ok(()) => {
                         let upper = statement.to_ascii_uppercase();
@@ -746,6 +762,31 @@ impl QueryTab {
                     .child(control("rollback", "Rollback", "undo-2", "ROLLBACK", open))
                     .child(control("end", "End", "square", "END", open).tooltip("End the transaction and keep it"))
             }))
+            .child({
+                let this = cx.entity();
+                let chosen = self.row_limit;
+                Button::new("row-limit")
+                    .label(format!("Limit: {}", limit_name(chosen)))
+                    .ghost()
+                    .small()
+                    .dropdown_caret(true)
+                    .tooltip("Rows kept of a statement that has no LIMIT of its own")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for limit in LIMITS {
+                            let this = this.clone();
+                            menu = menu.item(PopupMenuItem::new(limit_name(limit)).checked(limit == chosen).on_click(
+                                move |_, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.row_limit = limit;
+                                        cx.emit(QueryEvent::Limit(limit));
+                                        cx.notify();
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            })
             .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
                 button("format", "Format", "wand")
@@ -790,6 +831,15 @@ impl QueryTab {
             }))
             .child(div().w_64().child(Input::new(&self.filter).small().cleanable(true)))
             .child(div().flex_1())
+            .children(self.running.is_some().then(|| {
+                h_flex().gap_2().items_center().child(Spinner::new().small()).child(
+                    Button::new("cancel")
+                        .label("Cancel")
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, _| this.cancel())),
+                )
+            }))
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child(if shown == total {
                 format!("{total} rows")
             } else {
@@ -857,6 +907,13 @@ impl QueryTab {
         };
         v_flex().size_full().children(error).children(body).into_any_element()
     }
+}
+
+/// Choices of the row limit; 0 is no limit.
+pub const LIMITS: [usize; 6] = [100, 500, 1000, 10_000, 100_000, 0];
+
+pub fn limit_name(limit: usize) -> String {
+    if limit == 0 { "No limit".into() } else { format!("{limit} rows") }
 }
 
 /// Runs one statement, reporting its result as it arrives and keeping at most `limit` rows of it.
@@ -967,7 +1024,9 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)))
             .on_action(cx.listener(|this, _: &SaveScript, _, cx| this.save_script(cx)))
-            .on_action(cx.listener(|this, _: &CopyCell, _, cx| this.copy(|g, r, c| g.value(r, c).and_then(plain), cx)))
+            .on_action(cx.listener(|this, _: &CopyCell, _, cx| {
+                this.copy(|g, r, c| g.value(r, Grid::data_column(c)?).and_then(plain), cx)
+            }))
             .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy(|g, r, _| g.row_tsv(r), cx)))
             .on_action(cx.listener(|this, _: &CopyRowJson, _, cx| this.copy(|g, r, _| g.row_json(r), cx)))
             .on_action(cx.listener(|this, _: &CopyRowInsert, _, cx| {
@@ -975,6 +1034,11 @@ impl Render for QueryTab {
                 this.copy(move |g, r, _| g.row_insert(r, dialect), cx)
             }))
             .on_action(cx.listener(|this, _: &CopyAll, _, cx| this.copy(|g, _, _| Some(g.all_tsv()), cx)))
+            .on_action(cx.listener(|this, _: &ReloadResult, _, cx| {
+                if let Some(sql) = this.results.get(this.current).map(|r| r.sql.clone()) {
+                    this.start(vec![(0, sql)], cx);
+                }
+            }))
             .child(self.toolbar(cx))
             .children(self.in_transaction().then(|| {
                 let this = cx.entity();

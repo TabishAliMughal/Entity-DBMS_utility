@@ -14,7 +14,10 @@ use sqv_core::{Dialect, ResultColumn, Row, Value};
 /// Longest text a cell draws; the inspector shows the whole value.
 const CELL: usize = 200;
 
-actions!(grid, [CopyCell, CopyRow, CopyRowJson, CopyRowInsert, CopyAll]);
+actions!(grid, [CopyCell, CopyRow, CopyRowJson, CopyRowInsert, CopyAll, ReloadResult]);
+
+/// Width of the row-number column, the first one of the table.
+const NUMBER: f32 = 56.;
 
 #[derive(Default, Clone)]
 pub struct Data {
@@ -30,6 +33,10 @@ pub struct Grid {
     widths: Vec<f32>,
     sorted: Option<(usize, bool)>,
     filter: String,
+    /// Rows of `data` already in `view`.
+    seen: usize,
+    /// Offers running the statement again.
+    pub reloadable: bool,
 }
 
 impl Grid {
@@ -53,7 +60,27 @@ impl Grid {
     /// The same result with more rows.
     pub fn append(&mut self, data: Arc<Data>) {
         self.data = data;
-        self.refresh_view();
+        // Without a sort only the new rows are looked at, so that a long stream stays linear.
+        if self.sorted.is_some() {
+            self.refresh_view();
+        } else {
+            let from = self.seen;
+            self.extend_view(from);
+        }
+    }
+
+    /// The column of the data behind a column of the table; `None` for the row number.
+    pub fn data_column(column: usize) -> Option<usize> {
+        column.checked_sub(1)
+    }
+
+    fn extend_view(&mut self, from: usize) {
+        let filter = &self.filter;
+        let rows = &self.data.rows;
+        self.view.extend((from..rows.len()).filter(|&i| {
+            filter.is_empty() || rows[i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(filter)))
+        }));
+        self.seen = rows.len();
     }
 
     pub fn set_filter(&mut self, filter: &str) {
@@ -62,13 +89,9 @@ impl Grid {
     }
 
     fn refresh_view(&mut self) {
-        let filter = &self.filter;
+        self.view.clear();
+        self.extend_view(0);
         let rows = &self.data.rows;
-        self.view = (0..rows.len())
-            .filter(|&i| {
-                filter.is_empty() || rows[i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(filter)))
-            })
-            .collect();
         if let Some((column, descending)) = self.sorted {
             self.view.sort_by(|&a, &b| {
                 let order = compare(rows[a].get(column), rows[b].get(column));
@@ -170,7 +193,7 @@ fn compare(a: Option<&Value>, b: Option<&Value>) -> Ordering {
 
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &App) -> usize {
-        self.data.columns.len()
+        if self.data.columns.is_empty() { 0 } else { self.data.columns.len() + 1 }
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -178,6 +201,9 @@ impl TableDelegate for Grid {
     }
 
     fn column(&self, i: usize, _: &App) -> Column {
+        let Some(i) = Self::data_column(i) else {
+            return Column::new("number", "#").width(px(NUMBER)).text_right().resizable(false);
+        };
         let column = &self.data.columns[i];
         let mut shown = Column::new(format!("c{i}"), column.name.clone())
             .width(px(self.widths.get(i).copied().unwrap_or(120.)))
@@ -195,6 +221,7 @@ impl TableDelegate for Grid {
     }
 
     fn perform_sort(&mut self, column: usize, sort: ColumnSort, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let Some(column) = Self::data_column(column) else { return };
         self.sorted = match sort {
             ColumnSort::Ascending => Some((column, false)),
             ColumnSort::Descending => Some((column, true)),
@@ -211,6 +238,13 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let Some(column) = Self::data_column(column) else {
+            return div()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child((row + 1).to_string())
+                .into_any_element();
+        };
         let value = self.value(row, column);
         let null = matches!(value, Some(Value::Null));
         div()
@@ -219,6 +253,7 @@ impl TableDelegate for Grid {
             .text_size(px(12.5))
             .when(null, |cell| cell.italic().text_color(cx.theme().muted_foreground))
             .child(value.map(show).unwrap_or_default())
+            .into_any_element()
     }
 
     fn context_menu(
@@ -234,10 +269,14 @@ impl TableDelegate for Grid {
             .menu("Copy row as INSERT", Box::new(CopyRowInsert))
             .separator()
             .menu("Copy all rows", Box::new(CopyAll))
+            .when(self.reloadable, |menu| menu.separator().menu("Reload (run again)", Box::new(ReloadResult)))
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
-        self.value(row, column).map(show).unwrap_or_default()
+        match Self::data_column(column) {
+            Some(column) => self.value(row, column).map(show).unwrap_or_default(),
+            None => (row + 1).to_string(),
+        }
     }
 }
 

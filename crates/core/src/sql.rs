@@ -227,6 +227,11 @@ pub fn risk(statement: &str, production: bool) -> Option<&'static str> {
     }
 }
 
+/// Whether the statement says itself how many rows it wants.
+pub fn has_limit(statement: &str) -> bool {
+    top_words(statement).iter().any(|w| matches!(w.as_str(), "LIMIT" | "TOP" | "FETCH"))
+}
+
 /// The words of a statement outside quotes, comments and parentheses, upper case.
 fn top_words(statement: &str) -> Vec<String> {
     let (mut words, mut word, mut depth) = (Vec::new(), String::new(), 0_i32);
@@ -307,6 +312,14 @@ mod tests {
         for bad in ["drop table t", "TRUNCATE t", "alter table t drop column a"] {
             assert!(risk(bad, true).is_some(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_statement_with_its_own_limit_is_known() {
+        assert!(has_limit("select * from t limit 5000"));
+        assert!(has_limit("SELECT TOP (5) * FROM t"));
+        assert!(!has_limit("select * from t where a in (select a from u limit 1) -- limit"));
+        assert!(!has_limit("select 'limit' from t"));
     }
 
     #[test]
