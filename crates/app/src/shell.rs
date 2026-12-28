@@ -46,6 +46,7 @@ use crate::query::{
 use crate::structure::Structure;
 use crate::system::{self, System};
 use crate::tool::{Ctx, ToolEvent};
+use crate::tx::{self, Slot};
 use crate::wizard::Wizard;
 use crate::{icon, rt, theme, workbench};
 
@@ -207,6 +208,13 @@ enum Tool {
     Compare,
 }
 
+/// What waits for open transactions to be ended.
+#[derive(Clone, Copy)]
+enum Then {
+    Quit,
+    Disconnect,
+}
+
 /// The open command palette and its commands.
 type OpenPalette = (Entity<CommandState>, Vec<(String, Act)>);
 
@@ -214,6 +222,10 @@ pub struct Shell {
     settings: Settings,
     store: Store,
     live: HashMap<String, Live>,
+    /// The open transaction of each connection id.
+    transactions: HashMap<String, Slot>,
+    /// Closing the window was confirmed.
+    closing: bool,
     tabs: Vec<TabState>,
     active: usize,
     /// The tab shown beside the active one.
@@ -312,6 +324,8 @@ impl Shell {
             settings,
             store,
             live: HashMap::new(),
+            transactions: HashMap::new(),
+            closing: false,
             tabs: vec![TabState { title: "Home".into(), kind: TabKind::Home, _events: Vec::new() }],
             active: 0,
             other: None,
@@ -357,9 +371,11 @@ impl Shell {
         shell.restore(window, cx);
         shell.rebuild_tree(cx);
         let this = cx.entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            this.update(cx, |this, cx| this.save_session(cx));
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| {
+                this.save_session(cx);
+                this.closing || this.ask_transactions(None, Then::Quit, window, cx)
+            })
         });
         // Editor text is kept even if the app is killed.
         cx.spawn(async move |this, cx| {
@@ -535,6 +551,8 @@ impl Shell {
             Some((connection, profile.engine.dialect(), profile.read_only))
         });
         let limit = self.settings.row_limit;
+        let slot = query.read(cx).connection_id.as_ref().and_then(|id| self.transactions.get(id)).cloned();
+        let slot = slot.unwrap_or_default();
         let catalog = query
             .read(cx)
             .connection_id
@@ -542,7 +560,7 @@ impl Shell {
             .and_then(|id| Some(self.live.get(id)?.catalog.clone()))
             .unwrap_or_default();
         query.update(cx, |query, cx| {
-            query.connect(bound, limit);
+            query.connect(bound, limit, slot);
             query.complete_with(catalog, cx);
             cx.notify();
         });
@@ -757,6 +775,7 @@ impl Shell {
                         live.database = database;
                         live.unloaded = unloaded;
                         live.connection = Some(Arc::new(connection));
+                        this.transactions.insert(id.clone(), Slot::default());
                         live.version = info.version;
                         live.catalog = Arc::new(catalog);
                         remember(&mut this.recent.connections, objects::split(&id).0.to_owned());
@@ -779,10 +798,69 @@ impl Shell {
         self.rebuild_tree(cx);
     }
 
+    /// Connection ids at or under `id` with an open transaction; every one for `None`.
+    fn open_transactions(&self, id: Option<&str>) -> Vec<Slot> {
+        let under = |k: &str| id.is_none_or(|id| k == id || k.starts_with(&format!("{id}{}", objects::DATABASE)));
+        self.transactions.iter().filter(|(k, v)| under(k) && tx::current(v).is_some()).map(|(_, v)| v.clone()).collect()
+    }
+
+    /// True when nothing is open. Otherwise asks what to do with it, and does `then` afterwards.
+    fn ask_transactions(
+        &mut self,
+        id: Option<String>,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let open = self.open_transactions(id.as_deref());
+        if open.is_empty() {
+            return true;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "A transaction is still open",
+            Some("Commit keeps its changes; Rollback discards them."),
+            &["Commit", "Rollback", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice @ (0 | 1)) = answer.await else { return };
+            let task = rt().spawn(async move {
+                for slot in open {
+                    tx::end(slot, choice == 0).await?;
+                }
+                Ok::<_, sqv_core::DbError>(())
+            });
+            let done = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match done {
+                    Ok(Ok(())) => match then {
+                        Then::Quit => {
+                            this.closing = true;
+                            window.remove_window();
+                        }
+                        Then::Disconnect => {
+                            if let Some(id) = &id {
+                                this.disconnect(id, cx);
+                            }
+                        }
+                    },
+                    Ok(Err(e)) => this.message = format!("The transaction did not end: {e}"),
+                    Err(e) => this.message = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        false
+    }
+
     fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
         // Disconnecting a connection also closes the other databases opened through it.
         let under = format!("{id}{}", objects::DATABASE);
         self.live.retain(|k, _| k != id && !k.starts_with(&under));
+        // Dropping the session rolls back whatever was still open in it.
+        self.transactions.retain(|k, _| k != id && !k.starts_with(&under));
         if self.inspected.as_ref().is_some_and(|i| i.connection == id) {
             self.inspected = None;
         }
@@ -870,6 +948,7 @@ impl Shell {
             local: matches!(&profile.target, Target::Host(h)
                 if h.ssh.is_none() && ["localhost", "127.0.0.1", "::1", "."].contains(&h.host.as_str())),
             catalog: live.catalog.clone(),
+            tx: self.transactions.get(id).cloned().unwrap_or_default(),
         })
     }
 
@@ -1066,6 +1145,31 @@ impl Shell {
 
     /// Closes a tab, asking first when edits would be lost.
     fn ask_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabKind::Query(query)) = self.tabs.get(index).map(|t| &t.kind)
+            && query.read(cx).owns_transaction()
+        {
+            let query = query.clone();
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Close and roll back the transaction?",
+                Some("The transaction opened in this tab has not been committed."),
+                &["Roll back and close", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await != Ok(0) {
+                    return;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let index = this.tabs.iter().position(|t| matches!(&t.kind, TabKind::Query(q) if *q == query));
+                    if let Some(index) = index {
+                        this.close_tab(index, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         if !matches!(self.tabs.get(index).map(|t| &t.kind), Some(TabKind::Tool { dirty: true, .. })) {
             self.close_tab(index, window, cx);
             return;
@@ -1378,7 +1482,11 @@ impl Shell {
             Act::Settings => self.open_settings(cx),
             Act::ToggleTheme => self.change_settings(cx, |s| s.dark = !s.dark),
             Act::Connect(id) => self.connect(id, cx),
-            Act::Disconnect(id) => self.disconnect(&id, cx),
+            Act::Disconnect(id) => {
+                if self.ask_transactions(Some(id.clone()), Then::Disconnect, window, cx) {
+                    self.disconnect(&id, cx);
+                }
+            }
             Act::Refresh(id) => self.load_catalog(id, cx),
             Act::Edit(id) => self.open_form(Some(id), window, cx),
             Act::SelectTop(id, object) => {
@@ -2473,7 +2581,7 @@ impl Shell {
         let (status, transaction) = match &self.tabs[self.active].kind {
             TabKind::Query(query) => {
                 let query = query.read(cx);
-                (query.status.clone(), query.in_transaction)
+                (query.status.clone(), query.in_transaction())
             }
             _ => (String::new(), false),
         };

@@ -21,6 +21,7 @@ mod structure;
 mod system;
 mod theme;
 mod tool;
+mod tx;
 mod watchdog;
 mod wizard;
 mod workbench;

@@ -15,6 +15,7 @@ use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 
 use crate::query::home;
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
+use crate::tx;
 
 /// Width of the row-number column.
 const NUMBER: f32 = 56.;
@@ -179,7 +180,7 @@ impl DataTab {
         // One row more tells that there is a next page; `i64::MAX` is every engine's "all".
         let limit = if page == 0 { i64::MAX as usize } else { page + 1 };
         let query = edit::page(dialect, &self.name(), &filter, &order, offset, limit);
-        let connection = self.ctx.connection.clone();
+        let (connection, open) = (self.ctx.connection.clone(), tx::current(&self.ctx.tx));
         self.busy = true;
         self.editing = None;
         (self.message, self.failed) = (String::new(), false);
@@ -188,7 +189,7 @@ impl DataTab {
             async move {
                 // The filter is the user's own SQL; it must not smuggle in a second statement.
                 let query = sql::single(dialect, &query)?;
-                let mut data: DataSet = tool::fetch(connection.driver.as_ref(), &query).await?;
+                let mut data: DataSet = read(&connection, open.as_deref(), &query).await?;
                 // shortcut: ODBC has no common paging, so earlier pages are read and dropped.
                 if dialect == Dialect::Ansi {
                     data.rows = data.rows.into_iter().skip(offset).take(limit).collect();
@@ -410,9 +411,9 @@ impl DataTab {
         }
         let dialect = self.ctx.dialect;
         let query = edit::row(dialect, &self.name(), &self.table.columns, &self.key_of(row)).script(dialect);
-        let connection = self.ctx.connection.clone();
+        let (connection, open) = (self.ctx.connection.clone(), tx::current(&self.ctx.tx));
         self.busy = true;
-        tool::run(cx, async move { tool::fetch(connection.driver.as_ref(), &query).await }, move |this, result, cx| {
+        tool::run(cx, async move { read(&connection, open.as_deref(), &query).await }, move |this, result, cx| {
             this.busy = false;
             match result.map(|data: DataSet| data.rows.into_iter().next()) {
                 Ok(Some(found)) => {
@@ -459,6 +460,29 @@ impl DataTab {
         .item(item("Duplicate row", !tab.ctx.read_only, |t, r, _, _, cx| t.duplicate(r, cx)))
         .item(item("Revert row", changed, |t, r, _, _, cx| t.revert(r, cx)))
         .item(item(delete, !locked || !loaded, |t, _, _, _, cx| t.delete_row(cx)))
+    }
+
+    fn transaction(&mut self, commit: Option<bool>, cx: &mut Context<Self>) {
+        let (connection, dialect, slot) = (self.ctx.connection.clone(), self.ctx.dialect, self.ctx.tx.clone());
+        self.busy = true;
+        tool::run(
+            cx,
+            async move {
+                match commit {
+                    None => tx::begin(connection, dialect, slot).await,
+                    Some(commit) => tx::end(slot, commit).await,
+                }
+            },
+            move |this, result, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) if !this.pending() && commit.is_some() => this.load(cx),
+                    Ok(()) => {}
+                    Err(e) => (this.message, this.failed) = (e.to_string(), true),
+                }
+            },
+        );
+        cx.notify();
     }
 
     fn add_row(&mut self, values: Vec<Cell>, cx: &mut Context<Self>) {
@@ -577,11 +601,23 @@ impl DataTab {
             return;
         }
         let (connection, dialect) = (self.ctx.connection.clone(), self.ctx.dialect);
+        let open = tx::current(&self.ctx.tx);
+        let joined = open.is_some();
         self.busy = true;
         tool::run(
             cx,
-            async move { Ok(save(connection.driver.as_ref(), dialect, &statements).await) },
-            |this, result, cx| {
+            async move {
+                Ok(match &open {
+                    Some(tx) => match tx.session.lock().await.as_mut() {
+                        Some(session) => {
+                            edit::save(session.as_mut(), dialect, &statements, true).await.map_err(|(i, e)| (i, 0, e))
+                        }
+                        None => Err((0, 0, DbError::Other("the transaction's session is gone".into()))),
+                    },
+                    None => save(connection.driver.as_ref(), dialect, &statements).await,
+                })
+            },
+            move |this, result, cx| {
                 this.busy = false;
                 let count = targets.len();
                 let (done, error) = match result {
@@ -636,7 +672,11 @@ impl DataTab {
                         this.changed(cx);
                         // Defaults and generated values show only after reading again.
                         this.load(cx);
-                        this.message = format!("Saved {count} changes.");
+                        this.message = if joined {
+                            format!("{count} changes are in the open transaction; commit to keep them.")
+                        } else {
+                            format!("Saved {count} changes.")
+                        };
                     }
                 }
             },
@@ -817,6 +857,14 @@ impl DataTab {
     }
 }
 
+/// Reads in the open transaction when there is one.
+async fn read(connection: &sqv_drivers::Connection, open: Option<&tx::Tx>, sql: &str) -> sqv_core::Result<DataSet> {
+    match open {
+        Some(open) => tx::fetch(open, sql).await,
+        None => tool::fetch(connection.driver.as_ref(), sql).await,
+    }
+}
+
 /// Runs the statements in one transaction where a session can; else one by one. The error holds
 /// the failed statement, how many before it stayed, and why.
 async fn save(
@@ -934,6 +982,18 @@ impl Render for DataTab {
             )
             .child(div().flex_1())
             .child(
+                button("begin", "Begin")
+                    .disabled(
+                        !idle
+                            || self.ctx.read_only
+                            || tx::current(&self.ctx.tx).is_some()
+                            // Oracle starts one from the editor; the others have none.
+                            || edit::begin(self.ctx.dialect).is_none(),
+                    )
+                    .tooltip("Keep the saved changes back until you commit")
+                    .on_click(cx.listener(|this, _, _, cx| this.transaction(None, cx))),
+            )
+            .child(
                 button("apply", &format!("Save ({changes})"))
                     .primary()
                     .disabled(!idle || !pending)
@@ -1002,6 +1062,15 @@ impl Render for DataTab {
         } else {
             self.message.clone()
         };
+        let banner = tx::current(&self.ctx.tx).is_some().then(|| {
+            let this = cx.entity();
+            let other = this.clone();
+            tx::banner(
+                move |_, _, cx| this.update(cx, |this, cx| this.transaction(Some(true), cx)),
+                move |_, _, cx| other.update(cx, |this, cx| this.transaction(Some(false), cx)),
+                cx,
+            )
+        });
         v_flex()
             .size_full()
             .key_context("Data")
@@ -1014,6 +1083,7 @@ impl Render for DataTab {
             }))
             .child(first)
             .child(second)
+            .children(banner)
             .children(keyless.then(|| {
                 tool::bar(cx)
                     .child(

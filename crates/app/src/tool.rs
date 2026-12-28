@@ -26,6 +26,8 @@ pub struct Ctx {
     /// The server runs on this computer, so its files are at the paths it reports.
     pub local: bool,
     pub catalog: Arc<Catalog>,
+    /// The open transaction of the connection.
+    pub tx: crate::tx::Slot,
 }
 
 impl Ctx {

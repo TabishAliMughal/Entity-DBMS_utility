@@ -11,16 +11,17 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::*;
+use sqv_core::edit;
 use sqv_core::transfer::{Format, InsertTarget, TextOptions, export, plain};
 use sqv_core::{
     Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Session, Value, sql,
 };
 use sqv_drivers::Connection;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::complete::Completions;
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid};
+use crate::tx::{self, Slot, Tx};
 use crate::{icon, plan, rt};
 
 actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenScript, SaveScript]);
@@ -53,7 +54,6 @@ enum Progress {
 struct Outcome {
     ran: Vec<String>,
     error: Option<String>,
-    in_transaction: bool,
 }
 
 pub struct Selected {
@@ -64,8 +64,6 @@ pub struct Selected {
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
-type SharedSession = Arc<Mutex<Option<Box<dyn Session>>>>;
-
 pub struct QueryTab {
     pub connection_id: Option<String>,
     connection: Option<Arc<Connection>>,
@@ -74,7 +72,9 @@ pub struct QueryTab {
     pub editor: Entity<EditorState>,
     table: Entity<TableState<Grid>>,
     filter: Entity<InputState>,
-    session: SharedSession,
+    /// This tab's own session; a transaction opened on the connection elsewhere is used instead.
+    session: Arc<Tx>,
+    slot: Slot,
     results: Vec<ResultSet>,
     current: usize,
     running: Option<CancelToken>,
@@ -85,7 +85,6 @@ pub struct QueryTab {
     /// Run the whole script as soon as the connection is up.
     pending: bool,
     autocommit: bool,
-    pub in_transaction: bool,
     row_limit: usize,
     pub selected: Option<Selected>,
     pub status: String,
@@ -143,6 +142,7 @@ impl QueryTab {
             table,
             filter,
             session: Arc::default(),
+            slot: Slot::default(),
             results: Vec::new(),
             current: 0,
             running: None,
@@ -151,7 +151,6 @@ impl QueryTab {
             error: None,
             pending: false,
             autocommit: true,
-            in_transaction: false,
             row_limit: 1000,
             selected: None,
             status: String::new(),
@@ -161,8 +160,9 @@ impl QueryTab {
     }
 
     /// Binds the tab to a connection, or unbinds it with `None`.
-    pub fn connect(&mut self, connection: Option<(Arc<Connection>, Dialect, bool)>, row_limit: usize) {
+    pub fn connect(&mut self, connection: Option<(Arc<Connection>, Dialect, bool)>, row_limit: usize, slot: Slot) {
         self.row_limit = row_limit;
+        self.slot = slot;
         let (connection, dialect, read_only) = match connection {
             Some((c, d, r)) => (Some(c), d, r),
             None => (None, Dialect::Ansi, false),
@@ -171,7 +171,6 @@ impl QueryTab {
         if !same {
             self.close();
             self.session = Arc::default();
-            self.in_transaction = false;
         }
         (self.connection, self.dialect, self.read_only) = (connection, dialect, read_only);
     }
@@ -199,10 +198,40 @@ impl QueryTab {
         self.cancel();
         let session = self.session.clone();
         rt().spawn(async move {
-            if let Some(session) = session.lock().await.take() {
+            let taken = session.session.lock().await.take();
+            session.set_open(false);
+            if let Some(session) = taken {
                 let _ = session.finish().await;
             }
         });
+    }
+
+    /// Whether closing this tab would roll back a transaction.
+    pub fn owns_transaction(&self) -> bool {
+        self.session.is_open()
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        tx::current(&self.slot).is_some()
+    }
+
+    /// `BEGIN`, `COMMIT` or `ROLLBACK` in the words of the engine.
+    fn control(&mut self, word: &str, cx: &mut Context<Self>) {
+        // Oracle opens a transaction with the first change; only auto-commit has to stop.
+        if word == "BEGIN" && self.dialect == Dialect::Oracle {
+            self.autocommit = false;
+            self.session.set_open(true);
+            tx::keep(&self.slot, self.session.clone());
+            cx.notify();
+            return;
+        }
+        let statement = match word {
+            "BEGIN" => edit::begin(self.dialect).unwrap_or("BEGIN"),
+            // `END` is another name of `COMMIT` where it exists at all.
+            "END" if !matches!(self.dialect, Dialect::Postgres | Dialect::Sqlite) => "COMMIT",
+            word => word,
+        };
+        self.start(vec![(0, statement.to_owned())], cx);
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -312,35 +341,43 @@ impl QueryTab {
             table.refresh(cx);
         });
         self.status = "Running…".into();
-        let session = self.session.clone();
-        let (autocommit, in_transaction, limit) = (self.autocommit, self.in_transaction, self.row_limit.max(1));
+        // The connection has one transaction; while it is open every tab works in it.
+        let shared = tx::current(&self.slot).unwrap_or_else(|| self.session.clone());
+        let slot = self.slot.clone();
+        let (autocommit, limit) = (self.autocommit, self.row_limit.max(1));
         let dialect = self.dialect;
         let started = Instant::now();
         let (progress, mut steps) = tokio::sync::mpsc::unbounded_channel();
         let task = rt().spawn(async move {
-            let mut slot = session.lock().await;
-            let mut outcome = Outcome { ran: Vec::new(), error: None, in_transaction };
-            if slot.is_none() {
+            let mut held = shared.session.lock().await;
+            let mut outcome = Outcome { ran: Vec::new(), error: None };
+            let mut in_transaction = shared.is_open();
+            if held.is_none() {
                 match connection.driver.session().await {
-                    Ok(new) => *slot = Some(new),
+                    Ok(new) => *held = Some(new),
                     Err(e) => {
                         outcome.error = Some(e.to_string());
                         return outcome;
                     }
                 }
             }
-            let Some(session) = slot.as_mut() else { return outcome };
+            let Some(session) = held.as_mut() else { return outcome };
             let mut lost = false;
             for (line, statement) in statements {
                 let word = sql::first_word(&statement);
                 let controls = ["BEGIN", "START", "COMMIT", "ROLLBACK", "END", "SET"].contains(&word.as_str());
-                if !autocommit && !outcome.in_transaction && !controls {
+                if !autocommit && !in_transaction && !controls {
                     let begin = if dialect == Dialect::MsSql { "BEGIN TRANSACTION" } else { "BEGIN" };
                     if let Err(e) = session.execute(begin).await {
                         outcome.error = Some(e.to_string());
                         break;
                     }
-                    outcome.in_transaction = true;
+                    in_transaction = true;
+                }
+                // Marked before anything else can look, so that the grid does not miss it.
+                shared.set_open(in_transaction);
+                if in_transaction {
+                    tx::keep(&slot, shared.clone());
                 }
                 let opts = QueryOpts { cancel: token.clone(), ..Default::default() };
                 let _ = progress.send(Progress::Statement(statement.clone()));
@@ -352,10 +389,10 @@ impl QueryTab {
                             "BEGIN" if dialect == Dialect::MsSql && !upper.contains("TRAN") => {}
                             // A PL/SQL block.
                             "BEGIN" if dialect == Dialect::Oracle && upper.trim_end_matches(';').trim() != "BEGIN" => {}
-                            "BEGIN" | "START" => outcome.in_transaction = true,
-                            "COMMIT" | "END" => outcome.in_transaction = false,
+                            "BEGIN" | "START" => in_transaction = true,
+                            "COMMIT" | "END" => in_transaction = false,
                             "ROLLBACK" if !upper.contains(" TO ") => {
-                                outcome.in_transaction = false;
+                                in_transaction = false;
                             }
                             _ => {}
                         }
@@ -364,7 +401,7 @@ impl QueryTab {
                     Err(e) => {
                         // Cancelling on SQL Server closes the connection, which rolls back.
                         if dialect == Dialect::MsSql && matches!(e, DbError::Cancelled) {
-                            outcome.in_transaction = false;
+                            in_transaction = false;
                         }
                         lost = matches!(e, DbError::Connect(_) | DbError::Tls(_));
                         outcome.error = Some(describe(e, line));
@@ -374,8 +411,12 @@ impl QueryTab {
             }
             // A dead connection is dropped, so that the next run opens a new one.
             if lost {
-                *slot = None;
-                outcome.in_transaction = false;
+                *held = None;
+                in_transaction = false;
+            }
+            shared.set_open(in_transaction);
+            if in_transaction {
+                tx::keep(&slot, shared.clone());
             }
             outcome
         });
@@ -439,7 +480,6 @@ impl QueryTab {
     }
 
     fn finished(&mut self, outcome: Outcome, started: Instant, cx: &mut Context<Self>) {
-        self.in_transaction = outcome.in_transaction;
         self.error = outcome.error;
         self.mark_error(cx);
         let elapsed = started.elapsed();
@@ -638,6 +678,10 @@ impl QueryTab {
         });
     }
 
+    fn transactional(&self) -> bool {
+        self.connection.is_some() && !matches!(self.dialect, Dialect::ClickHouse | Dialect::Snowflake)
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running.is_some();
         let button = |id: &'static str, label: &'static str, name: &str| {
@@ -682,22 +726,26 @@ impl QueryTab {
                     .ghost()
                     .small()
                     .selected(self.autocommit)
-                    .disabled(running || self.in_transaction)
+                    .disabled(running || self.in_transaction())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.autocommit = !this.autocommit;
                         cx.notify();
                     })),
             )
-            .child(
-                button("commit", "Commit", "check")
-                    .disabled(running || !self.in_transaction)
-                    .on_click(cx.listener(|this, _, _, cx| this.start(vec![(0, "COMMIT".into())], cx))),
-            )
-            .child(
-                button("rollback", "Rollback", "undo-2")
-                    .disabled(running || !self.in_transaction)
-                    .on_click(cx.listener(|this, _, _, cx| this.start(vec![(0, "ROLLBACK".into())], cx))),
-            )
+            .children(self.transactional().then(|| {
+                let open = self.in_transaction();
+                let control = |id: &'static str, label: &'static str, name: &str, word: &'static str, on: bool| {
+                    button(id, label, name)
+                        .disabled(running || !on)
+                        .on_click(cx.listener(move |this, _, _, cx| this.control(word, cx)))
+                };
+                h_flex()
+                    .gap_1()
+                    .child(control("begin", "Begin", "play", "BEGIN", !open && !self.read_only))
+                    .child(control("commit", "Commit", "check", "COMMIT", open))
+                    .child(control("rollback", "Rollback", "undo-2", "ROLLBACK", open))
+                    .child(control("end", "End", "square", "END", open).tooltip("End the transaction and keep it"))
+            }))
             .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
                 button("format", "Format", "wand")
@@ -716,9 +764,6 @@ impl QueryTab {
             )
             .child(div().flex_1())
             .children(self.read_only.then(|| div().text_xs().text_color(cx.theme().danger).child("Read-only")))
-            .children(
-                self.in_transaction.then(|| div().text_xs().text_color(cx.theme().primary).child("Transaction open")),
-            )
     }
 
     fn results_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -931,6 +976,15 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|this, _: &CopyAll, _, cx| this.copy(|g, _, _| Some(g.all_tsv()), cx)))
             .child(self.toolbar(cx))
+            .children(self.in_transaction().then(|| {
+                let this = cx.entity();
+                let other = this.clone();
+                tx::banner(
+                    move |_, _, cx| this.update(cx, |this, cx| this.control("COMMIT", cx)),
+                    move |_, _, cx| other.update(cx, |this, cx| this.control("ROLLBACK", cx)),
+                    cx,
+                )
+            }))
             .child(
                 v_resizable("query-split")
                     .child(
