@@ -10,6 +10,11 @@ pub enum Node {
     Connection(String),
     /// A heading with no actions.
     Group,
+    /// A database of a server. `connection` is the id its own session goes by.
+    Database {
+        connection: String,
+        access: bool,
+    },
     Schema {
         connection: String,
         name: String,
@@ -43,6 +48,41 @@ pub struct Item {
     pub children: Vec<Item>,
 }
 
+/// Between a saved connection's id and a database of its server.
+pub const DATABASE: char = '\u{1f}';
+
+/// The saved connection an id belongs to, and the database when it is not the connection's own.
+pub fn split(id: &str) -> (&str, Option<&str>) {
+    id.split_once(DATABASE).map_or((id, None), |(connection, database)| (connection, Some(database)))
+}
+
+/// The row of one database. `objects` is `None` until it has been connected to; `note` says why.
+pub fn database(
+    connection: &str,
+    name: &str,
+    access: bool,
+    objects: Option<Vec<Item>>,
+    note: &str,
+    expanded: bool,
+    nodes: &mut HashMap<String, Node>,
+) -> Item {
+    let id = format!("{connection}//database/{name}");
+    nodes.insert(id.clone(), Node::Database { connection: connection.into(), access });
+    let children = objects.unwrap_or_else(|| {
+        // Stands in so that the row can be opened.
+        vec![Item { id: format!("{id}//"), label: note.into(), ..Default::default() }]
+    });
+    let detail = if access { String::new() } else { "no access".into() };
+    Item {
+        id,
+        label: name.into(),
+        detail,
+        expanded,
+        folder: access,
+        children: if access { children } else { Vec::new() },
+    }
+}
+
 /// Children of a connection row. `filter` keeps objects whose name contains it, ignoring case.
 /// A table's columns and keys are built only when its id is in `open`, so that big schemas stay fast.
 pub fn build(
@@ -51,11 +91,14 @@ pub fn build(
     filter: &str,
     open: &HashSet<String>,
     unloaded: &[String],
+    // A server engine keeps the schema level even when there is only one.
+    nested: bool,
     nodes: &mut HashMap<String, Node>,
 ) -> Vec<Item> {
     let filter = filter.to_lowercase();
     let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
-    let single = catalog.schemas.len() == 1 && unloaded.is_empty();
+    let alone = catalog.schemas.len() == 1 && unloaded.is_empty();
+    let single = alone && !nested;
     let mut schemas = Vec::new();
     for schema in &catalog.schemas {
         let base = format!("{connection}/{}", schema.name);
@@ -110,13 +153,18 @@ pub fn build(
             group(name, false, children, nodes);
         }
 
+        // A schema with nothing in it says so; a connection with no rows under it looks broken.
+        if groups.is_empty() && filter.is_empty() {
+            let label = format!("No tables in schema {}", schema.name);
+            groups.push(Item { id: format!("{base}//empty"), label, ..Default::default() });
+        }
         if single {
             return groups;
         }
         if !groups.is_empty() || !unloaded.is_empty() {
             let node = Node::Schema { connection: connection.into(), name: schema.name.clone(), loaded: true };
             nodes.insert(base.clone(), node);
-            let expanded = !filter.is_empty() || matches!(schema.name.as_str(), "main" | "public" | "dbo");
+            let expanded = alone || !filter.is_empty() || matches!(schema.name.as_str(), "main" | "public" | "dbo");
             schemas.push(Item {
                 id: base,
                 label: schema.name.clone(),
@@ -245,20 +293,40 @@ mod tests {
         };
         let mut nodes = HashMap::new();
         let mut open = HashSet::new();
-        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], false, &mut nodes);
         assert_eq!(tree[0].children[0].children[0].label, "…");
         open.insert("c/main/table/Employee".to_owned());
-        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &[], false, &mut nodes);
         assert_eq!(tree.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Tables", "Views"]);
         assert_eq!(tree[0].children[0].children[0].detail, "int  PK");
         assert!(matches!(&nodes[&tree[0].children[1].id], Node::Object { object, .. } if object.name == "project"));
 
-        let lazy = build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &["audit".into()], &mut nodes);
+        let lazy =
+            build("c", &Catalog { schemas: vec![schema.clone()] }, "", &open, &["audit".into()], false, &mut nodes);
         assert_eq!(lazy.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["audit", "main"]);
         assert!(matches!(nodes["c/audit"], Node::Schema { loaded: false, .. }));
 
-        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &open, &[], &mut nodes);
+        let tree = build("c", &Catalog { schemas: vec![schema] }, "EMPLOY", &open, &[], false, &mut nodes);
         assert_eq!(tree[0].children.len(), 1);
         assert!(tree[1].expanded);
+    }
+
+    #[test]
+    fn an_empty_database_still_shows_its_schema_and_the_others_can_be_opened() {
+        // What the `postgres` database of a new server looks like: `public`, holding nothing.
+        let empty = Catalog { schemas: vec![Schema { name: "public".into(), ..Default::default() }] };
+        let mut nodes = HashMap::new();
+        let tree = build("c", &empty, "", &HashSet::new(), &[], true, &mut nodes);
+        assert_eq!(tree[0].label, "public");
+        assert!(tree[0].expanded);
+        assert_eq!(tree[0].children[0].label, "No tables in schema public");
+
+        let other = format!("c{DATABASE}shop");
+        let row = database(&other, "shop", true, None, "Loading…", false, &mut nodes);
+        assert!(row.folder && !row.expanded && row.children.len() == 1);
+        assert_eq!(split(&other), ("c", Some("shop")));
+        assert_eq!(split("c"), ("c", None));
+        let closed = database(&other, "secret", false, None, "", false, &mut nodes);
+        assert_eq!((closed.detail.as_str(), closed.children.len()), ("no access", 0));
     }
 }

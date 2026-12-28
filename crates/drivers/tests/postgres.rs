@@ -19,6 +19,14 @@ async fn open() -> Option<PostgresDriver> {
     Some(PostgresDriver::connect(options, "127.0.0.1", Duration::from_secs(60)).await.unwrap())
 }
 
+/// Reads only, so any server will do.
+#[tokio::test]
+async fn the_server_lists_its_databases() {
+    let Some(db) = open().await else { return };
+    let (names, current) = sqv_drivers::schemas::databases(&db).await.unwrap();
+    assert!(names.contains(&(current, true)));
+}
+
 #[tokio::test]
 async fn server() {
     let Some(db) = open().await else { return };

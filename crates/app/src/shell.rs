@@ -100,6 +100,9 @@ struct TabState {
 
 #[derive(Default)]
 struct Live {
+    /// The server's databases (with access) and the one in use; empty where there is no such level.
+    databases: Vec<(String, bool)>,
+    database: String,
     connection: Option<Arc<Connection>>,
     catalog: Arc<Catalog>,
     /// Schemas not read yet; they are read when opened in the tree.
@@ -330,6 +333,13 @@ impl Shell {
         };
         let expanded = cx.subscribe(&shell.tree, |this, _, event: &tree::TreeEvent, cx| {
             if let tree::TreeEvent::Expanded(id) = event
+                && let Some(Node::Database { connection, access: true }) = this.nodes.get(id.as_str())
+                && !this.live.contains_key(connection)
+            {
+                let connection = connection.clone();
+                this.connect(connection, cx);
+            }
+            if let tree::TreeEvent::Expanded(id) = event
                 && let Some(Node::Schema { connection, name, loaded: false }) = this.nodes.get(id.as_str())
             {
                 let (connection, name) = (connection.clone(), name.clone());
@@ -408,6 +418,7 @@ impl Shell {
     }
 
     fn profile(&self, id: &str) -> Option<&ConnectionProfile> {
+        let (id, _) = objects::split(id);
         self.store.connections.iter().find(|p| p.id == id)
     }
 
@@ -672,7 +683,14 @@ impl Shell {
     }
 
     fn connect(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(profile) = self.profile(&id).cloned() else { return };
+        let Some(mut profile) = self.profile(&id).cloned() else { return };
+        // Another database of the server: its own session, listed under the saved connection.
+        if let (base, Some(database)) = objects::split(&id) {
+            if let Target::Host(host) = &mut profile.target {
+                host.database = Some(database.to_owned());
+            }
+            self.connect(base.to_owned(), cx);
+        }
         // A query tab without a connection takes the one clicked in the sidebar.
         if let TabKind::Query(query) = &self.tabs[self.active].kind
             && query.read(cx).connection_id.is_none()
@@ -710,7 +728,9 @@ impl Shell {
             } else {
                 (connection.driver.catalog(&Scope::default()).await?, Vec::new())
             };
-            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded))
+            // A server that refuses the list still has its current database to show.
+            let databases = schemas::databases(connection.driver.as_ref()).await.unwrap_or_default();
+            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases))
         });
         cx.spawn(async move |this, cx| {
             let done = task.await;
@@ -719,12 +739,14 @@ impl Shell {
                 let Some(live) = this.live.get_mut(&id).filter(|l| l.busy) else { return };
                 live.busy = false;
                 match done {
-                    Ok(Ok((connection, info, catalog, unloaded))) => {
+                    Ok(Ok((connection, info, catalog, unloaded, (databases, database)))) => {
+                        live.databases = databases;
+                        live.database = database;
                         live.unloaded = unloaded;
                         live.connection = Some(Arc::new(connection));
                         live.version = info.version;
                         live.catalog = Arc::new(catalog);
-                        remember(&mut this.recent.connections, id.clone());
+                        remember(&mut this.recent.connections, objects::split(&id).0.to_owned());
                         data::save("recent.toml", &this.recent);
                     }
                     Ok(Err(e)) => live.error = Some(e.to_string()),
@@ -745,7 +767,9 @@ impl Shell {
     }
 
     fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.live.remove(id);
+        // Disconnecting a connection also closes the other databases opened through it.
+        let under = format!("{id}{}", objects::DATABASE);
+        self.live.retain(|k, _| k != id && !k.starts_with(&under));
         if self.inspected.as_ref().is_some_and(|i| i.connection == id) {
             self.inspected = None;
         }
@@ -1080,10 +1104,48 @@ impl Shell {
         let mut ordered: Vec<&ConnectionProfile> = self.store.connections.iter().collect();
         ordered.sort_by_key(|p| p.group.clone());
         for profile in ordered {
+            let nested = matches!(profile.engine.dialect(), Dialect::Postgres | Dialect::MsSql | Dialect::MySql);
             let live = self.live.get(&profile.id);
             let children = live
                 .filter(|l| l.connection.is_some())
-                .map(|l| objects::build(&profile.id, &l.catalog, &filter, &self.opened, &l.unloaded, &mut nodes))
+                .map(|l| {
+                    if l.databases.is_empty() {
+                        return objects::build(
+                            &profile.id,
+                            &l.catalog,
+                            &filter,
+                            &self.opened,
+                            &l.unloaded,
+                            nested,
+                            &mut nodes,
+                        );
+                    }
+                    let mut rows = Vec::new();
+                    for (name, access) in &l.databases {
+                        let current = *name == l.database;
+                        // The connection's own database uses the connection's session.
+                        let id = if current {
+                            profile.id.clone()
+                        } else {
+                            format!("{}{}{name}", profile.id, objects::DATABASE)
+                        };
+                        let state = self.live.get(&id);
+                        let found = state.filter(|s| s.connection.is_some()).map(|s| {
+                            objects::build(&id, &s.catalog, &filter, &self.opened, &s.unloaded, true, &mut nodes)
+                        });
+                        let named = name.to_lowercase().contains(&filter.to_lowercase());
+                        if !named && found.as_ref().is_none_or(Vec::is_empty) {
+                            continue;
+                        }
+                        let note = match state {
+                            Some(s) if s.busy => "Connecting…".to_owned(),
+                            Some(s) if s.error.is_some() => format!("Failed: {}", s.error.clone().unwrap_or_default()),
+                            _ => "Loading…".to_owned(),
+                        };
+                        rows.push(objects::database(&id, name, *access, found, &note, current, &mut nodes));
+                    }
+                    rows
+                })
                 .unwrap_or_default();
             nodes.insert(profile.id.clone(), Node::Connection(profile.id.clone()));
             let state = match live {
@@ -1721,7 +1783,9 @@ impl Shell {
                 let node = nodes.get(&id).cloned();
                 let name = match &node {
                     Some(Node::Connection(id)) if connected.contains(id) => "database-zap",
-                    Some(Node::Connection(_)) => "database",
+                    Some(Node::Connection(_)) => "server",
+                    Some(Node::Database { connection, .. }) if connected.contains(connection) => "database-zap",
+                    Some(Node::Database { .. }) => "database",
                     Some(Node::Object { object, .. }) => match object.kind {
                         ObjectKind::Table => "table",
                         ObjectKind::View => "eye",
@@ -1764,6 +1828,7 @@ impl Shell {
                         let double = event.click_count() == 2;
                         let act = match &node {
                             Some(Node::Connection(id)) => Some(Act::Connect(id.clone())),
+                            Some(Node::Database { connection, access: true }) => Some(Act::Connect(connection.clone())),
                             Some(Node::Object { connection, object }) if double && is_relation(object.kind) => {
                                 Some(Act::SelectTop(connection.clone(), object.clone()))
                             }
@@ -1792,7 +1857,7 @@ impl Shell {
             let id = entry.item().id.to_string();
             let mut entries: Vec<(&str, Act)> = Vec::new();
             match nodes.get(&id) {
-                Some(Node::Connection(id)) => {
+                Some(Node::Connection(id) | Node::Database { connection: id, access: true }) => {
                     if connected.contains(id) {
                         entries.push(("New query", Act::NewQuery(Some(id.clone()))));
                         entries.push(("Refresh", Act::Refresh(id.clone())));
@@ -2382,7 +2447,9 @@ impl Shell {
                 }
                 _ => "not connected".into(),
             };
-            Some(format!("{}  ·  {state}", profile.name))
+            let database = self.live.get(&id).map(|l| l.database.as_str()).filter(|d| !d.is_empty());
+            let name = database.map_or_else(|| profile.name.clone(), |d| format!("{} / {d}", profile.name));
+            Some(format!("{name}  ·  {state}"))
         });
         let (status, transaction) = match &self.tabs[self.active].kind {
             TabKind::Query(query) => {
