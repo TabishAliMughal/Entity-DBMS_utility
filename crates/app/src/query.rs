@@ -24,7 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::complete::Completions;
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid, ReloadResult};
 use crate::tx::{self, Slot, Tx};
-use crate::{icon, plan, rt};
+use crate::{icon, menus, plan, rt};
 
 actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenScript, SaveScript]);
 
@@ -1085,15 +1085,26 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &OpenScript, window, cx| this.open_script(window, cx)))
             .on_action(cx.listener(|this, _: &SaveScript, _, cx| this.save_script(cx)))
             .on_action(cx.listener(|this, _: &CopyCell, _, cx| {
-                this.copy(|g, r, c| g.value(r, Grid::data_column(c)?).and_then(plain), cx)
+                menus::used("Copy cell", cx);
+                this.copy(|g, r, c| g.value(r, Grid::data_column(c)?).and_then(plain), cx);
             }))
-            .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy(|g, r, _| g.row_tsv(r), cx)))
-            .on_action(cx.listener(|this, _: &CopyRowJson, _, cx| this.copy(|g, r, _| g.row_json(r), cx)))
+            .on_action(cx.listener(|this, _: &CopyRow, _, cx| {
+                menus::used("Copy row", cx);
+                this.copy(|g, r, _| g.row_tsv(r), cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyRowJson, _, cx| {
+                menus::used("Copy row as JSON", cx);
+                this.copy(|g, r, _| g.row_json(r), cx);
+            }))
             .on_action(cx.listener(|this, _: &CopyRowInsert, _, cx| {
+                menus::used("Copy row as INSERT", cx);
                 let dialect = this.dialect;
-                this.copy(move |g, r, _| g.row_insert(r, dialect), cx)
+                this.copy(move |g, r, _| g.row_insert(r, dialect), cx);
             }))
-            .on_action(cx.listener(|this, _: &CopyAll, _, cx| this.copy(|g, _, _| Some(g.all_tsv()), cx)))
+            .on_action(cx.listener(|this, _: &CopyAll, _, cx| {
+                menus::used("Copy all rows", cx);
+                this.copy(|g, _, _| Some(g.all_tsv()), cx);
+            }))
             .on_action(cx.listener(|this, _: &ReloadResult, _, cx| {
                 if let Some(sql) = this.results.get(this.current).map(|r| r.sql.clone()) {
                     this.start(vec![(0, sql)], cx);

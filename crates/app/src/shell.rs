@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -39,6 +39,7 @@ use crate::designer::Designer;
 use crate::diagram_view::DiagramView;
 use crate::finder::{Compare, Search, Side};
 use crate::grid::CopyCell;
+use crate::menus::{self, Menus};
 use crate::object_editor::{Kind, ObjectEditor};
 use crate::objects::{self, Node};
 use crate::query::{
@@ -194,6 +195,8 @@ enum Act {
     Split,
     Logs,
     Change(Change),
+    Copy(String),
+    ScriptDrop(String, ObjectRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +222,54 @@ enum State {
     Inactive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    One,
+    Others,
+    Right,
+    All,
+}
+
+/// Every entry the object and row menus can show, for the Settings page.
+const MENU_ENTRIES: [&str; 36] = [
+    "New query",
+    "Refresh",
+    "Disconnect",
+    "Connect",
+    "Edit connection",
+    "Select top 1000",
+    "Edit data",
+    "Design table",
+    "Show in diagram",
+    "Edit definition",
+    "Import data…",
+    "Export data…",
+    "Script as CREATE",
+    "Script as DROP",
+    "Copy name",
+    "New table",
+    "ER diagram",
+    "Structure",
+    "Statistics",
+    "Search data",
+    "New schema…",
+    "New database…",
+    "Rename…",
+    "Truncate…",
+    "Drop…",
+    "Copy cell",
+    "Copy row",
+    "Copy row as JSON",
+    "Copy row as INSERT",
+    "Copy all rows",
+    "Reload row",
+    "Reload table",
+    "Edit cell",
+    "Set NULL",
+    "Duplicate row",
+    "Revert row",
+];
+
 /// What waits for open transactions to be ended.
 #[derive(Clone, Copy)]
 enum Then {
@@ -243,12 +294,16 @@ pub struct Shell {
     other: Option<usize>,
     /// Whether the active tab is the right one of the two.
     on_right: bool,
+    /// The tab a right click was last on.
+    menu_tab: usize,
     /// The message last written to the log.
     logged: String,
     tree: Entity<tree::TreeState>,
     /// Table rows that have been expanded; only their columns are built.
     opened: HashSet<String>,
     items: Vec<tree::TreeItem>,
+    /// Rows to close at the next rebuild of the tree.
+    collapsed: Vec<String>,
     nodes: Rc<HashMap<String, Node>>,
     details: Rc<HashMap<String, String>>,
     filter: Entity<InputState>,
@@ -342,10 +397,12 @@ impl Shell {
             active: 0,
             other: None,
             on_right: false,
+            menu_tab: 0,
             logged: String::new(),
             tree: cx.new(|cx| tree::TreeState::new(cx)),
             opened: HashSet::new(),
             items: Vec::new(),
+            collapsed: Vec::new(),
             nodes: Rc::default(),
             details: Rc::default(),
             filter,
@@ -360,6 +417,12 @@ impl Shell {
             _events: events,
         };
         let expanded = cx.subscribe(&shell.tree, |this, _, event: &tree::TreeEvent, cx| {
+            if let tree::TreeEvent::Expanded(id) = event
+                && this.settings.auto_collapse
+                && matches!(this.nodes.get(id.as_str()), Some(Node::Connection(_) | Node::Database { .. }))
+            {
+                this.collapse_others(Some(id.as_str()), cx);
+            }
             if let tree::TreeEvent::Expanded(id) = event
                 && let Some(Node::Database { connection, access: true }) = this.nodes.get(id.as_str())
                 && !this.live.contains_key(connection)
@@ -1241,6 +1304,9 @@ impl Shell {
         }
         let mut before = HashMap::new();
         expanded(&self.items, &mut before);
+        for id in self.collapsed.drain(..) {
+            before.insert(id.into(), false);
+        }
 
         let filter = self.filter.read(cx).value().trim().to_owned();
         let mut nodes = HashMap::new();
@@ -1351,6 +1417,31 @@ impl Shell {
         let items = self.items.clone();
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
         cx.notify();
+    }
+
+    /// Closes every connection and database row except `keep` and the ones it lies under.
+    fn collapse_others(&mut self, keep: Option<&str>, cx: &mut Context<Self>) {
+        fn walk(
+            items: &[tree::TreeItem],
+            keep: Option<&str>,
+            nodes: &HashMap<String, Node>,
+            out: &mut Vec<String>,
+        ) -> bool {
+            let mut held = false;
+            for item in items {
+                let inside = walk(&item.children, keep, nodes, out);
+                let mine = inside || keep == Some(item.id.as_ref());
+                if !mine && matches!(nodes.get(item.id.as_ref()), Some(Node::Connection(_) | Node::Database { .. })) {
+                    out.push(item.id.to_string());
+                }
+                held |= mine;
+            }
+            held
+        }
+        let mut closed = Vec::new();
+        walk(&self.items, keep, &self.nodes, &mut closed);
+        self.collapsed = closed;
+        self.rebuild_tree(cx);
     }
 
     fn table_of(&self, connection: &str, object: &ObjectRef) -> Option<&Table> {
@@ -1553,6 +1644,12 @@ impl Shell {
             Act::Split => self.toggle_split(window, cx),
             Act::Logs => cx.open_with_system(&data::log_dir()),
             Act::Change(change) => self.open_change(change, window, cx),
+            Act::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Act::ScriptDrop(id, object) => {
+                let keyword = if object.kind == ObjectKind::View { "VIEW" } else { "TABLE" };
+                let name = dialect(self, &id).qualify(object.schema.as_deref(), &object.name);
+                self.new_query(Some(id), format!("DROP {keyword} {name};"), window, cx);
+            }
             Act::Export(id, object) => self.export_table(id, object, window, cx),
         }
         cx.notify();
@@ -1752,6 +1849,7 @@ impl Shell {
 
     // Views
 
+    /// The tabs, at the top of the work pane: they belong to it, not to the window.
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.tabs.iter().enumerate().map(|(i, tab)| {
             let (name, color) = match &tab.kind {
@@ -1778,18 +1876,7 @@ impl Shell {
             }
             let dragged = DraggedTab { index: i, title: tab.title.clone().into() };
             let shown = shown
-                // Or the title bar takes the drag and moves the window, and Windows treats the tab as
-                // caption, which reports no held button while the pointer moves.
-                .occlude()
-                // Occluding also hides the strip behind from the wheel.
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                    let delta = event.delta.pixel_delta(window.line_height());
-                    let mut offset = this.tab_scroll.offset();
-                    offset.x += delta.x + delta.y;
-                    this.tab_scroll.set_offset(offset);
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, _| this.menu_tab = i))
                 .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
                 .drag_over::<DraggedTab>(|tab, _, _, cx| tab.bg(cx.theme().sidebar_accent))
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
@@ -1808,41 +1895,80 @@ impl Shell {
                     })),
             )
         });
-        TitleBar::new().child(
-            h_flex()
-                .gap_1()
-                .flex_1()
-                // Zero width, then grow: many tabs must not push the window buttons off.
-                .w_0()
-                .min_w_0()
-                .child(
-                    Button::new("sidebar")
-                        .icon(icon("panel-left"))
-                        .ghost()
-                        .small()
-                        .tooltip("Sidebar (Ctrl+B)")
-                        .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.sidebar = !s.sidebar))),
-                )
-                .child(
-                    TabBar::new("tabs")
-                        .segmented()
-                        .min_w_0()
-                        .menu(true)
-                        .track_scroll(&self.tab_scroll)
-                        .children(tabs)
-                        .selected_index(self.active)
-                        .max_width(px(220.))
-                        .on_click(cx.listener(|this, index: &usize, window, cx| this.show_tab(*index, window, cx))),
-                )
-                .child(
-                    Button::new("new-tab")
-                        .icon(icon("plus"))
-                        .ghost()
-                        .small()
-                        .tooltip("New query (Ctrl+T)")
-                        .on_click(cx.listener(|this, _, window, cx| this.new_query(None, String::new(), window, cx))),
-                ),
-        )
+        let this = cx.entity();
+        h_flex()
+            .id("tab-strip")
+            .flex_none()
+            .gap_1()
+            .pb_1()
+            .min_w_0()
+            .child(
+                TabBar::new("tabs")
+                    .segmented()
+                    .min_w_0()
+                    .menu(true)
+                    .track_scroll(&self.tab_scroll)
+                    .children(tabs)
+                    .selected_index(self.active)
+                    .max_width(px(220.))
+                    .on_click(cx.listener(|this, index: &usize, window, cx| this.show_tab(*index, window, cx))),
+            )
+            .child(
+                Button::new("new-tab")
+                    .icon(icon("plus"))
+                    .ghost()
+                    .small()
+                    .tooltip("New query (Ctrl+T)")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_query(None, String::new(), window, cx))),
+            )
+            .context_menu(move |menu, _, cx| {
+                let index = this.read(cx).menu_tab;
+                let count = this.read(cx).tabs.len();
+                let item = |label: &'static str, on: bool, which: Closing| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label).disabled(!on).on_click(move |_, window, cx| {
+                        this.update(cx, |this, cx| this.close_many(index, which, window, cx));
+                    })
+                };
+                // Home stays.
+                menu.item(item("Close", index > 0, Closing::One))
+                    .item(item("Close others", count > if index > 0 { 2 } else { 1 }, Closing::Others))
+                    .item(item("Close to the right", index + 1 < count, Closing::Right))
+                    .item(item("Close all", count > 1, Closing::All))
+            })
+    }
+
+    fn close_many(&mut self, index: usize, which: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        if which == Closing::One {
+            self.ask_close(index, window, cx);
+            return;
+        }
+        let mut kept = 0;
+        for i in (1..self.tabs.len()).rev() {
+            let chosen = match which {
+                Closing::Others => i != index,
+                Closing::Right => i > index,
+                _ => true,
+            };
+            if !chosen {
+                continue;
+            }
+            // Closing several at once never throws work away.
+            let unsaved = match &self.tabs[i].kind {
+                TabKind::Tool { dirty, .. } => *dirty,
+                TabKind::Query(query) => query.read(cx).owns_transaction(),
+                _ => false,
+            };
+            if unsaved {
+                kept += 1;
+            } else {
+                self.close_tab(i, window, cx);
+            }
+        }
+        if kept > 0 {
+            self.message = format!("{kept} tabs with unsaved changes or an open transaction stay open.");
+        }
+        cx.notify();
     }
 
     fn nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1859,13 +1985,22 @@ impl Shell {
         let nav = |id: &'static str, name: &str, tip: &'static str, enabled: bool| {
             Button::new(id).icon(icon(name)).ghost().small().tooltip(tip).disabled(!enabled)
         };
-        h_flex()
-            .h(px(38.))
-            .flex_none()
+        // The title bar is the menu bar: one row for both.
+        let menu = h_flex()
+            .flex_1()
+            .w_0()
+            .min_w_0()
             .gap_2()
-            .px_2()
+            .pr_2()
             .items_center()
-            .bg(cx.theme().title_bar)
+            .child(
+                Button::new("sidebar")
+                    .icon(icon("panel-left"))
+                    .ghost()
+                    .small()
+                    .tooltip("Sidebar (Ctrl+B)")
+                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.sidebar = !s.sidebar))),
+            )
             .child(
                 nav("back", "arrow-left", "Previous object", self.trail_at > 0)
                     .on_click(cx.listener(|this, _, _, cx| this.travel(-1, cx))),
@@ -1930,7 +2065,8 @@ impl Shell {
                     .selected(self.settings.inspector)
                     .tooltip("Details panel (Ctrl+I)")
                     .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.inspector = !s.inspector))),
-            )
+            );
+        TitleBar::new().child(menu)
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2112,9 +2248,9 @@ impl Shell {
                 })
             })
             .collect();
-        let objects = tree::tree(&self.tree, rows).context_menu(move |_, entry, mut menu, _, _| {
+        let objects = tree::tree(&self.tree, rows).context_menu(move |_, entry, mut menu, _, cx| {
             let id = entry.item().id.to_string();
-            let mut entries: Vec<(&str, Act)> = Vec::new();
+            let mut entries: Vec<(&'static str, Act)> = Vec::new();
             match nodes.get(&id) {
                 Some(Node::Connection(id) | Node::Database { connection: id, access: true }) => {
                     if connected.contains(id) {
@@ -2174,17 +2310,18 @@ impl Shell {
                 }
                 _ => {}
             }
-            if let Some(Node::Column { name, .. } | Node::Part { name, .. }) = nodes.get(&id) {
-                let name = name.clone();
-                menu = menu.item(PopupMenuItem::new("Copy name").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                }));
-            }
-            if let Some(Node::Object { object, .. }) = nodes.get(&id) {
-                let name = object.name.clone();
-                menu = menu.item(PopupMenuItem::new("Copy name").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                }));
+            match nodes.get(&id) {
+                Some(Node::Column { name, .. } | Node::Part { name, .. }) => {
+                    entries.push(("Copy name", Act::Copy(name.clone())));
+                }
+                Some(Node::Object { connection, object }) => {
+                    entries.push(("Copy name", Act::Copy(object.name.clone())));
+                    if is_relation(object.kind) {
+                        entries.push(("Export data…", Act::Export(connection.clone(), object.clone())));
+                        entries.push(("Script as DROP", Act::ScriptDrop(connection.clone(), object.clone())));
+                    }
+                }
+                _ => {}
             }
             let change = |connection: &String, action, object, schema: Option<String>, name: &str| {
                 Act::Change(Change { connection: connection.clone(), action, object, schema, name: name.to_owned() })
@@ -2241,33 +2378,28 @@ impl Shell {
                 }
                 _ => {}
             }
-            for (label, act) in entries {
+            // What removes things stays at the bottom however often it is used.
+            let (removing, rest): (Vec<_>, Vec<_>) =
+                entries.into_iter().partition(|(label, _)| label.starts_with("Drop") || label.starts_with("Truncate"));
+            let ordered = menus::arrange(rest, |e| e.0, cx);
+            let separate = !removing.is_empty() && !ordered.is_empty();
+            let removing = menus::arrange(removing, |e| e.0, cx);
+            let item = |(label, act): (&'static str, Act)| {
                 let shell = menu_shell.clone();
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    menus::used(label, cx);
                     let act = act.clone();
                     shell.update(cx, |this, cx| this.run_act(act, window, cx));
-                }));
+                })
+            };
+            for entry in ordered {
+                menu = menu.item(item(entry));
             }
-            // Destructive statements open in an editor and wait there.
-            if let Some(Node::Object { connection, object }) = nodes.get(&id)
-                && is_relation(object.kind)
-            {
-                let (shell, connection_id, table) = (menu_shell.clone(), connection.clone(), object.clone());
-                menu = menu.item(PopupMenuItem::new("Export data…").on_click(move |_, window, cx| {
-                    let act = Act::Export(connection_id.clone(), table.clone());
-                    shell.update(cx, |this, cx| this.run_act(act, window, cx));
-                }));
-                let shell = menu_shell.clone();
-                let (connection, object) = (connection.clone(), object.clone());
-                menu = menu.separator().item(PopupMenuItem::new("Script as DROP").on_click(move |_, window, cx| {
-                    shell.update(cx, |this, cx| {
-                        let dialect = this.profile(&connection).map_or(Dialect::Ansi, |p| p.engine.dialect());
-                        let keyword = if object.kind == ObjectKind::View { "VIEW" } else { "TABLE" };
-                        let name = dialect.qualify(object.schema.as_deref(), &object.name);
-                        let act = Act::Script(connection.clone(), format!("DROP {keyword} {name};"));
-                        this.run_act(act, window, cx);
-                    });
-                }));
+            if separate {
+                menu = menu.separator();
+            }
+            for entry in removing {
+                menu = menu.item(item(entry));
             }
             menu
         });
@@ -2301,6 +2433,23 @@ impl Shell {
                     .px_1()
                     .justify_between()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("CONNECTIONS"))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("auto-collapse")
+                            .icon(icon("chevrons-down-up"))
+                            .ghost()
+                            .xsmall()
+                            .selected(self.settings.auto_collapse)
+                            .tooltip("Auto-collapse: opening a connection or database closes the others")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_settings(cx, |s| s.auto_collapse = !s.auto_collapse);
+                                if this.settings.auto_collapse {
+                                    // The one in use stays open.
+                                    let keep = this.current_connection(cx);
+                                    this.collapse_others(keep.as_deref(), cx);
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("add-connection")
                             .icon(icon("plus"))
@@ -2620,6 +2769,7 @@ impl Shell {
                         services,
                         cx,
                     ))
+                    .child(self.menu_settings(cx))
                     .child(row(
                         "Logs",
                         "Window messages and crashes. No passwords; an error may quote a name or a value.",
@@ -2634,6 +2784,85 @@ impl Shell {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Puts `label` into, or takes it out of, the pinned or hidden set.
+    fn toggle_menu_entry(
+        set: fn(&mut Menus) -> &mut std::collections::BTreeSet<String>,
+        label: &'static str,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
+        move |_, _, cx| {
+            menus::change(cx, |m| {
+                let set = set(m);
+                if !set.remove(label) {
+                    set.insert(label.to_owned());
+                }
+            });
+            cx.refresh_windows();
+        }
+    }
+
+    fn menu_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let menus = cx.global::<Menus>();
+        let by_use = menus.by_use;
+        let entries: Vec<(&'static str, u32, bool, bool)> = MENU_ENTRIES
+            .iter()
+            .map(|&label| {
+                let used = menus.used.get(label).copied().unwrap_or(0);
+                (label, used, menus.pinned.contains(label), menus.hidden.contains(label))
+            })
+            .collect();
+        let rows: Vec<_> = entries
+            .into_iter()
+            .map(|(label, used, pinned, hidden)| {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(180.)).text_sm().child(label))
+                    .child(div().w(px(70.)).text_xs().child(format!("{used} uses")))
+                    .child(
+                        Button::new(SharedString::from(format!("pin-{label}")))
+                            .label("Pin")
+                            .outline()
+                            .xsmall()
+                            .selected(pinned)
+                            .on_click(Self::toggle_menu_entry(|m| &mut m.pinned, label)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("hide-{label}")))
+                            .label("Hide")
+                            .outline()
+                            .xsmall()
+                            .selected(hidden)
+                            .on_click(Self::toggle_menu_entry(|m| &mut m.hidden, label)),
+                    )
+            })
+            .collect();
+        v_flex()
+            .gap_2()
+            .p_4()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child("Right-click menus")
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(Switch::new("by-use").checked(by_use).label("Most used first").on_click(cx.listener(
+                        |_, _, _, cx| {
+                            menus::change(cx, |m| m.by_use = !m.by_use);
+                            cx.notify();
+                        },
+                    )))
+                    .child(Button::new("reset-menus").label("Reset").outline().xsmall().on_click(cx.listener(
+                        |_, _, _, cx| {
+                            menus::change(cx, |m| *m = Menus::default());
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .children(rows)
     }
 
     fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2898,10 +3127,30 @@ impl Render for Shell {
                     .into_any_element()
             }
         };
+        let main = v_flex().size_full().px_1().child(self.tab_strip(cx)).child(div().flex_1().min_h_0().child(main));
+        let shell = cx.entity();
         let body = h_resizable("body")
+            .on_resize(move |state, _, cx| {
+                let sizes = state.read(cx).sizes().clone();
+                shell.update(cx, |this, _| {
+                    // A hidden panel reports no width worth keeping.
+                    if this.settings.sidebar
+                        && let Some(width) = sizes.first().filter(|w| **w >= px(180.))
+                    {
+                        this.settings.sidebar_width = f32::from(*width);
+                    }
+                    if this.settings.inspector
+                        && sizes.len() > 1
+                        && let Some(width) = sizes.last().filter(|w| **w >= px(200.))
+                    {
+                        this.settings.inspector_width = f32::from(*width);
+                    }
+                    data::save("settings.toml", &this.settings);
+                });
+            })
             .child(
                 resizable_panel()
-                    .size(px(260.))
+                    .size(px(self.settings.sidebar_width))
                     .size_range(px(180.)..px(520.))
                     .visible(self.settings.sidebar)
                     .child(self.sidebar(cx)),
@@ -2909,7 +3158,7 @@ impl Render for Shell {
             .child(resizable_panel().child(main))
             .child(
                 resizable_panel()
-                    .size(px(280.))
+                    .size(px(self.settings.inspector_width))
                     .size_range(px(200.)..px(640.))
                     .visible(self.settings.inspector)
                     .child(self.inspector(cx)),
@@ -2938,7 +3187,6 @@ impl Render for Shell {
                 }),
             )
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
-            .child(self.tab_strip(cx))
             .child(self.nav_bar(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))

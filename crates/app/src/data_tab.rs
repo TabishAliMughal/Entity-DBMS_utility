@@ -15,7 +15,7 @@ use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 
 use crate::query::home;
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
-use crate::tx;
+use crate::{menus, tx};
 
 /// Width of the row-number column.
 const NUMBER: f32 = 56.;
@@ -436,30 +436,37 @@ impl DataTab {
         let loaded = row < tab.rows.len();
         let changed = !loaded || tab.deleted.contains(&row) || tab.edits.keys().any(|k| k.0 == row);
         let locked = tab.locked().is_some();
-        let item = |label: &str, on: bool, run: fn(&mut Self, usize, usize, &mut Window, &mut Context<Self>)| {
+        type Run = fn(&mut DataTab, usize, usize, &mut Window, &mut Context<DataTab>);
+        let entries: Vec<(&str, bool, Run)> = vec![
+            ("Copy cell", true, |t, r, c, _, cx| {
+                let text = t.cell(r, c).map(|v| plain(&v).unwrap_or_else(|| "NULL".into()));
+                t.copy(text, cx);
+            }),
+            ("Copy row", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_tsv(0), cx)),
+            ("Copy row as JSON", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_json(0), cx)),
+            ("Copy row as INSERT", true, |t, r, _, _, cx| t.copy(Some(t.insert_text(r)), cx)),
+            ("Copy all rows", true, |t, _, _, _, cx| t.copy_all(cx)),
+            ("Reload row", loaded, |t, r, _, _, cx| t.reload_row(r, cx)),
+            ("Reload table", !tab.pending(), |t, _, _, _, cx| t.load(cx)),
+            ("Edit cell", !locked, |t, r, c, window, cx| t.start_edit(r, c, window, cx)),
+            ("Set NULL", !locked, |t, r, c, _, cx| t.set(r, c, Some(Value::Null), cx)),
+            ("Duplicate row", !tab.ctx.read_only, |t, r, _, _, cx| t.duplicate(r, cx)),
+            ("Revert row", changed, |t, r, _, _, cx| t.revert(r, cx)),
+        ];
+        let item = |(label, on, run): (&'static str, bool, Run)| {
             let this = this.clone();
-            PopupMenuItem::new(label.to_owned()).disabled(!on).on_click(move |_, window, cx| {
+            PopupMenuItem::new(label).disabled(!on).on_click(move |_, window, cx| {
+                menus::used(label, cx);
                 this.update(cx, |tab, cx| run(tab, row, column, window, cx));
             })
         };
         let delete = if tab.deleted.contains(&row) { "Undo delete" } else { "Delete row" };
-        menu.item(item("Copy cell", true, |t, r, c, _, cx| {
-            let text = t.cell(r, c).map(|v| plain(&v).unwrap_or_else(|| "NULL".into()));
-            t.copy(text, cx);
-        }))
-        .item(item("Copy row", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_tsv(0), cx)))
-        .item(item("Copy row as JSON", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_json(0), cx)))
-        .item(item("Copy row as INSERT", true, |t, r, _, _, cx| t.copy(Some(t.insert_text(r)), cx)))
-        .item(item("Copy all rows", true, |t, _, _, _, cx| t.copy_all(cx)))
-        .separator()
-        .item(item("Reload row", loaded, |t, r, _, _, cx| t.reload_row(r, cx)))
-        .item(item("Reload table", !tab.pending(), |t, _, _, _, cx| t.load(cx)))
-        .separator()
-        .item(item("Edit cell", !locked, |t, r, c, window, cx| t.start_edit(r, c, window, cx)))
-        .item(item("Set NULL", !locked, |t, r, c, _, cx| t.set(r, c, Some(Value::Null), cx)))
-        .item(item("Duplicate row", !tab.ctx.read_only, |t, r, _, _, cx| t.duplicate(r, cx)))
-        .item(item("Revert row", changed, |t, r, _, _, cx| t.revert(r, cx)))
-        .item(item(delete, !locked || !loaded, |t, _, _, _, cx| t.delete_row(cx)))
+        // Deleting stays at the bottom however often it is used.
+        menus::arrange(entries, |e| e.0, cx)
+            .into_iter()
+            .fold(menu, |menu, entry| menu.item(item(entry)))
+            .separator()
+            .item(item((delete, !locked || !loaded, |t, _, _, _, cx| t.delete_row(cx))))
     }
 
     fn transaction(&mut self, commit: Option<bool>, cx: &mut Context<Self>) {

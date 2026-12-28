@@ -14,6 +14,7 @@ mod diagram_view;
 mod finder;
 mod grid;
 mod instance;
+mod menus;
 mod object_editor;
 mod objects;
 mod plan;
@@ -63,6 +64,7 @@ fn main() {
         gpui_kit::init(cx);
         shell::bind_keys(cx);
         watchdog::start(cx);
+        menus::load(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
             window_min_size: Some(size(px(900.), px(560.))),

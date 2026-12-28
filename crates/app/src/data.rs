@@ -68,6 +68,10 @@ pub struct Settings {
     pub row_limit: usize,
     pub inspector: bool,
     pub sidebar: bool,
+    pub sidebar_width: f32,
+    pub inspector_width: f32,
+    /// Opening a connection or database closes the others in the list.
+    pub auto_collapse: bool,
     pub history: bool,
     pub mica: bool,
     /// Offer starting and stopping the database services of this computer.
@@ -85,6 +89,9 @@ impl Default for Settings {
             row_limit: 1000,
             inspector: true,
             sidebar: true,
+            sidebar_width: 260.,
+            inspector_width: 280.,
+            auto_collapse: false,
             history: true,
             mica: true,
             services: false,

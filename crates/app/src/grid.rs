@@ -261,15 +261,22 @@ impl TableDelegate for Grid {
         _: usize,
         menu: PopupMenu,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        menu.menu("Copy cell", Box::new(CopyCell))
-            .menu("Copy row", Box::new(CopyRow))
-            .menu("Copy row as JSON", Box::new(CopyRowJson))
-            .menu("Copy row as INSERT", Box::new(CopyRowInsert))
-            .separator()
-            .menu("Copy all rows", Box::new(CopyAll))
-            .when(self.reloadable, |menu| menu.separator().menu("Reload (run again)", Box::new(ReloadResult)))
+        let entries: Vec<(&str, Box<dyn Action>)> = vec![
+            ("Copy cell", Box::new(CopyCell)),
+            ("Copy row", Box::new(CopyRow)),
+            ("Copy row as JSON", Box::new(CopyRowJson)),
+            ("Copy row as INSERT", Box::new(CopyRowInsert)),
+            ("Copy all rows", Box::new(CopyAll)),
+        ];
+        let mut menu = crate::menus::arrange(entries, |e| e.0, cx)
+            .into_iter()
+            .fold(menu, |menu, (label, action)| menu.menu(label, action));
+        if self.reloadable {
+            menu = menu.separator().menu("Reload (run again)", Box::new(ReloadResult));
+        }
+        menu
     }
 
     fn cell_text(&self, row: usize, column: usize, _: &App) -> String {
