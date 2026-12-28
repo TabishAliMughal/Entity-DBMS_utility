@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 futures-util = "0.3"
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
+raw-window-handle = "0.6"
 roxmltree = "0.21.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,7 +24,13 @@ sqv-drivers = { version = "26.12.24", path = "../drivers" }
 sqv-drivers-extra = { version = "26.12.24", path = "../drivers-extra" }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync"] }
 toml = "0.9"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

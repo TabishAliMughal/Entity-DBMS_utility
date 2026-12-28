@@ -8066,6 +8066,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "lsp-types",
+ "raw-window-handle",
  "roxmltree",
  "serde",
  "serde_json",

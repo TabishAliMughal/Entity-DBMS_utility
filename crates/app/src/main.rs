@@ -18,6 +18,7 @@ mod plan;
 mod query;
 mod shell;
 mod structure;
+mod system;
 mod theme;
 mod tool;
 mod wizard;

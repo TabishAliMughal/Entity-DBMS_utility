@@ -18,6 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sqv_core::transfer::{InsertTarget, TextOptions, export};
 use sqv_core::{
     Catalog, ConnectionProfile, Dialect, ObjectKind, ObjectRef, QueryOpts, Schema, SchemaChange, Scope, Table,
@@ -43,6 +44,7 @@ use crate::query::{
     home,
 };
 use crate::structure::Structure;
+use crate::system::{self, System};
 use crate::tool::{Ctx, ToolEvent};
 use crate::wizard::Wizard;
 use crate::{icon, rt, theme, workbench};
@@ -232,7 +234,9 @@ pub struct Shell {
     snippets: Snippets,
     recent: Recent,
     /// Whether the window has the Mica material now.
-    mica: Option<bool>,
+    /// The backdrop and frame the window was last given: see-through and dark.
+    frame: Option<(bool, bool)>,
+    system: System,
     tab_scroll: ScrollHandle,
     /// The tab last scrolled into view.
     revealed: usize,
@@ -248,7 +252,8 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings: Settings = data::load("settings.toml");
-        apply_theme(&settings, cx);
+        let system = System::read();
+        apply_theme(&settings, &system, cx);
         let (store, message) = match Store::load(&data::connections_file()) {
             Ok(store) => (store, String::new()),
             Err(e) => (Store::default(), e.to_string()),
@@ -263,6 +268,13 @@ impl Shell {
             InputState::new(window, cx).placeholder("Folder with oci.dll").default_value(settings.oracle_client.clone())
         });
         let events = vec![
+            // Back from Windows Settings, or Windows changed colour mode.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.follow_system(false, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |this, _, cx| this.follow_system(true, cx)),
             cx.subscribe_in(&oracle_client, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let folder = input.read(cx).value().trim().trim_matches('"').to_owned();
@@ -286,7 +298,8 @@ impl Shell {
             history: data::load("history.toml"),
             snippets: data::load("snippets.toml"),
             recent: data::load("recent.toml"),
-            mica: None,
+            frame: None,
+            system,
             tab_scroll: ScrollHandle::new(),
             revealed: 0,
             accent,
@@ -1366,10 +1379,22 @@ impl Shell {
         change(&mut self.settings);
         data::save("settings.toml", &self.settings);
         if before != look(&self.settings) {
-            apply_theme(&self.settings, cx);
+            apply_theme(&self.settings, &self.system, cx);
         }
         self.bind_all(cx);
         cx.notify();
+    }
+
+    /// Takes up what Windows changed. GPUI sets the frame again on a change of colour mode,
+    /// so `repaint` gives it ours once more.
+    fn follow_system(&mut self, repaint: bool, cx: &mut Context<Self>) {
+        let system = System::read();
+        if repaint || system != self.system {
+            self.system = system;
+            self.frame = None;
+            apply_theme(&self.settings, &system, cx);
+            cx.notify();
+        }
     }
 
     // Command palette
@@ -1468,6 +1493,7 @@ impl Shell {
                 .justify_center()
                 .items_start()
                 .pt(px(80.))
+                .bg(hsla(0., 0., 0., if self.system.contrast.is_some() { 0. } else { 0.28 }))
                 .child(
                     div()
                         .w(px(560.))
@@ -1477,7 +1503,12 @@ impl Shell {
                         .border_color(cx.theme().border)
                         .bg(cx.theme().popover)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(command),
+                        .child(command)
+                        .with_animation(
+                            "palette-in",
+                            Animation::new(FADE).with_easing(ease_out_quint()),
+                            |panel, t| panel.opacity(t).mt(px(-8. * (1. - t))),
+                        ),
                 ),
         )
     }
@@ -2193,7 +2224,7 @@ impl Shell {
                     .child(row("Dark theme", "Off uses the light theme.", dark, cx))
                     .child(row(
                         "Mica background",
-                        "Desktop tint on the window frame, when the theme matches Windows.",
+                        "Desktop tint on the window frame. Off while Windows transparency effects or high contrast ask.",
                         mica,
                         cx,
                     ))
@@ -2333,7 +2364,9 @@ impl Shell {
                     }
                 }))
             })
+            .relative()
             .child(self.content(index, cx))
+            .child(veil(("veil", index), cx))
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2382,6 +2415,19 @@ impl Shell {
     }
 }
 
+/// A short cross-fade from the panel colour. It lies over the content, which keeps its element
+/// ids and so its state, takes no clicks, and is gone for good once run. GPUI skips it when
+/// Windows animations are off.
+fn veil(id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
+    div().absolute().top_0().left_0().size_full().bg(cx.theme().colors.list).with_animation(
+        id,
+        Animation::new(FADE).with_easing(ease_out_quint()),
+        |veil, t| veil.opacity(1. - t),
+    )
+}
+
+const FADE: Duration = Duration::from_millis(160);
+
 /// Adds the schemas of `found`, replacing those of the same name.
 fn merge(catalog: &mut Catalog, found: Catalog) {
     for schema in found.schemas {
@@ -2420,9 +2466,9 @@ fn bytes_text(bytes: u64) -> String {
     }
 }
 
-fn apply_theme(settings: &Settings, cx: &mut App) {
+fn apply_theme(settings: &Settings, system: &System, cx: &mut App) {
     let accent = settings.accent.as_deref().and_then(theme::parse_accent);
-    theme::apply(settings.dark, accent, settings.mica, cx);
+    theme::apply(settings.dark, accent, system.glass(settings.mica), system, cx);
 }
 
 fn is_relation(kind: ObjectKind) -> bool {
@@ -2439,13 +2485,20 @@ impl Render for Shell {
             self.revealed = self.active;
             self.tab_scroll.scroll_to_item(self.active);
         }
-        if self.mica != Some(self.settings.mica) {
-            self.mica = Some(self.settings.mica);
-            window.set_background_appearance(if self.settings.mica {
+        let frame = (self.system.glass(self.settings.mica), cx.theme().mode.is_dark());
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            let (glass, dark) = frame;
+            window.set_background_appearance(if glass {
                 WindowBackgroundAppearance::MicaBackdrop
             } else {
                 WindowBackgroundAppearance::Opaque
             });
+            if let Ok(handle) = HasWindowHandle::window_handle(window)
+                && let RawWindowHandle::Win32(handle) = handle.as_raw()
+            {
+                system::set_dark_frame(handle.hwnd.get() as _, dark);
+            }
         }
         if self.message != self.logged {
             self.logged.clone_from(&self.message);
