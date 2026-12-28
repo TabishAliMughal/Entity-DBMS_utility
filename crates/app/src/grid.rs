@@ -18,6 +18,8 @@ actions!(grid, [CopyCell, CopyRow, CopyRowJson, CopyRowInsert, CopyAll, ReloadRe
 
 /// Width of the row-number column, the first one of the table.
 const NUMBER: f32 = 56.;
+/// Above this many rows, filtering and sorting run in the background.
+const BACKGROUND_ABOVE: usize = 20_000;
 
 #[derive(Default, Clone)]
 pub struct Data {
@@ -35,6 +37,8 @@ pub struct Grid {
     filter: String,
     /// Rows of `data` already in `view`.
     seen: usize,
+    /// Which background rebuild of `view` is the newest.
+    generation: u64,
     /// Offers running the statement again.
     pub reloadable: bool,
 }
@@ -58,15 +62,47 @@ impl Grid {
     }
 
     /// The same result with more rows.
-    pub fn append(&mut self, data: Arc<Data>) {
+    pub fn append(&mut self, data: Arc<Data>, cx: &mut Context<TableState<Self>>) {
         self.data = data;
         // Without a sort only the new rows are looked at, so that a long stream stays linear.
         if self.sorted.is_some() {
-            self.refresh_view();
+            self.rebuild(cx);
         } else {
             let from = self.seen;
             self.extend_view(from);
         }
+    }
+
+    /// Filters and sorts again; a large result off the UI thread, so that the window keeps answering.
+    fn rebuild(&mut self, cx: &mut Context<TableState<Self>>) {
+        self.generation += 1;
+        if self.data.rows.len() <= BACKGROUND_ABOVE {
+            self.refresh_view();
+            return;
+        }
+        let (data, filter, sorted) = (self.data.clone(), self.filter.clone(), self.sorted);
+        let (generation, seen) = (self.generation, self.data.rows.len());
+        cx.spawn(async move |table, cx| {
+            let view = cx.background_executor().spawn(async move { view_of(&data, &filter, sorted) }).await;
+            let _ = table.update(cx, |table, cx| {
+                let grid = table.delegate_mut();
+                if grid.generation == generation {
+                    grid.view = view;
+                    grid.seen = seen;
+                    if grid.sorted.is_none() {
+                        grid.extend_view(seen);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The filter as typed.
+    pub fn filter_later(&mut self, filter: &str, cx: &mut Context<TableState<Self>>) {
+        self.filter = filter.to_lowercase();
+        self.rebuild(cx);
     }
 
     /// The column of the data behind a column of the table; `None` for the row number.
@@ -75,12 +111,8 @@ impl Grid {
     }
 
     fn extend_view(&mut self, from: usize) {
-        let filter = &self.filter;
-        let rows = &self.data.rows;
-        self.view.extend((from..rows.len()).filter(|&i| {
-            filter.is_empty() || rows[i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(filter)))
-        }));
-        self.seen = rows.len();
+        self.view.extend(matching(&self.data.rows, &self.filter, from));
+        self.seen = self.data.rows.len();
     }
 
     pub fn set_filter(&mut self, filter: &str) {
@@ -89,15 +121,8 @@ impl Grid {
     }
 
     fn refresh_view(&mut self) {
-        self.view.clear();
-        self.extend_view(0);
-        let rows = &self.data.rows;
-        if let Some((column, descending)) = self.sorted {
-            self.view.sort_by(|&a, &b| {
-                let order = compare(rows[a].get(column), rows[b].get(column));
-                if descending { order.reverse() } else { order }
-            });
-        }
+        self.view = view_of(&self.data, &self.filter, self.sorted);
+        self.seen = self.data.rows.len();
     }
 
     pub fn value(&self, row: usize, column: usize) -> Option<&Value> {
@@ -150,6 +175,25 @@ impl Grid {
         let columns: Vec<String> = self.data.columns.iter().map(|c| dialect.quote(&c.name)).collect();
         Some(format!("INSERT INTO table_name ({}) VALUES ({});", columns.join(", "), values.join(", ")))
     }
+}
+
+fn matching<'a>(rows: &'a [Row], filter: &'a str, from: usize) -> impl Iterator<Item = usize> + 'a {
+    (from..rows.len()).filter(move |&i| {
+        filter.is_empty() || rows[i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(filter)))
+    })
+}
+
+/// The rows to show, as indexes into `data.rows`.
+fn view_of(data: &Data, filter: &str, sorted: Option<(usize, bool)>) -> Vec<usize> {
+    let rows = &data.rows;
+    let mut view: Vec<usize> = matching(rows, filter, 0).collect();
+    if let Some((column, descending)) = sorted {
+        view.sort_by(|&a, &b| {
+            let order = compare(rows[a].get(column), rows[b].get(column));
+            if descending { order.reverse() } else { order }
+        });
+    }
+    view
 }
 
 fn tsv(value: &Value) -> String {
@@ -227,7 +271,7 @@ impl TableDelegate for Grid {
             ColumnSort::Descending => Some((column, true)),
             ColumnSort::Default => None,
         };
-        self.refresh_view();
+        self.rebuild(cx);
         cx.notify();
     }
 

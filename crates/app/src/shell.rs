@@ -113,6 +113,8 @@ struct Live {
     /// Schemas not read yet; they are read when opened in the tree.
     unloaded: Vec<String>,
     version: String,
+    /// Size of a file database when it was opened.
+    file_bytes: Option<u64>,
     busy: bool,
     error: Option<String>,
 }
@@ -841,7 +843,11 @@ impl Shell {
             };
             // A server that refuses the list still has its current database to show.
             let databases = schemas::databases(connection.driver.as_ref()).await.unwrap_or_default();
-            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases))
+            let file_bytes = match &profile.target {
+                Target::File { path } => tokio::fs::metadata(path).await.ok().map(|m| m.len()),
+                _ => None,
+            };
+            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases, file_bytes))
         };
         // A server that stops answering part way must not leave the connection "connecting" for ever.
         let task = rt().spawn(async move {
@@ -861,7 +867,8 @@ impl Shell {
                 let Some(live) = this.live.get_mut(&id).filter(|l| l.busy) else { return };
                 live.busy = false;
                 match done {
-                    Ok(Ok((connection, info, catalog, unloaded, (databases, database)))) => {
+                    Ok(Ok((connection, info, catalog, unloaded, (databases, database), file_bytes))) => {
+                        live.file_bytes = file_bytes;
                         live.databases = databases;
                         live.database = database;
                         live.unloaded = unloaded;
@@ -2630,10 +2637,7 @@ impl Shell {
             .map(|(profile, live)| {
                 let tables: Vec<&Table> = live.catalog.schemas.iter().flat_map(|s| &s.tables).collect();
                 let sizes: Vec<u64> = tables.iter().filter_map(|t| t.size_bytes).collect();
-                let file = match &profile.target {
-                    Target::File { path } => std::fs::metadata(path).ok().map(|m| m.len()),
-                    _ => None,
-                };
+                let file = live.file_bytes;
                 let rows: Vec<u64> = tables.iter().filter_map(|t| t.row_estimate).collect();
                 Database {
                     connection: profile.id.clone(),

@@ -116,7 +116,7 @@ impl QueryTab {
                 if matches!(event, InputEvent::Change) {
                     let text = filter.read(cx).value();
                     this.table.update(cx, |table, cx| {
-                        table.delegate_mut().set_filter(&text);
+                        table.delegate_mut().filter_later(&text, cx);
                         table.refresh(cx);
                     });
                 }
@@ -544,7 +544,7 @@ impl QueryTab {
                 } else {
                     let data = self.results[index].data.clone();
                     self.table.update(cx, |table, cx| {
-                        table.delegate_mut().append(data);
+                        table.delegate_mut().append(data, cx);
                         cx.notify();
                     });
                 }
