@@ -194,3 +194,11 @@ async fn a_session_keeps_its_transaction_and_can_be_cancelled() {
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(batches(&mut *session, "SELECT 1").await.len(), 2);
 }
+
+#[tokio::test]
+async fn the_server_lists_its_databases() {
+    let Some(connection) = open().await else { return };
+    let (names, current) = sqv_drivers::schemas::databases(connection.driver.as_ref()).await.unwrap();
+    assert!(names.iter().any(|(name, access)| name == "master" && *access));
+    assert!(names.iter().any(|(name, _)| *name == current), "the database in use is listed: {current}");
+}
