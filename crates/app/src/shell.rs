@@ -32,7 +32,7 @@ use crate::admin_tab::AdminTab;
 use crate::charts::Charts;
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
 use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
-use crate::data_tab::DataTab;
+use crate::data_tab::{DataTab, SaveData};
 use crate::designer::Designer;
 use crate::diagram_view::DiagramView;
 use crate::finder::{Compare, Search, Side};
@@ -73,6 +73,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-/", ToggleComment, Some("Query")),
         KeyBinding::new("ctrl-o", OpenScript, Some("Query")),
         KeyBinding::new("ctrl-s", SaveScript, Some("Query")),
+        KeyBinding::new("ctrl-s", SaveData, Some("Data")),
         KeyBinding::new("ctrl-c", CopyCell, Some("DataTable")),
     ]);
 }
@@ -705,7 +706,8 @@ impl Shell {
         }
         live.busy = true;
         live.error = None;
-        let task = rt().spawn(async move {
+        let shown = profile.name.clone();
+        let work = async move {
             let secrets = match profile.target {
                 Target::File { .. } => Secrets::default(),
                 _ => secrets_of(&profile.id),
@@ -731,6 +733,17 @@ impl Shell {
             // A server that refuses the list still has its current database to show.
             let databases = schemas::databases(connection.driver.as_ref()).await.unwrap_or_default();
             Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases))
+        };
+        // A server that stops answering part way must not leave the connection "connecting" for ever.
+        let task = rt().spawn(async move {
+            let started = std::time::Instant::now();
+            let done = tokio::time::timeout(OPEN_TIMEOUT, work).await.unwrap_or_else(|_| {
+                Err(sqv_core::DbError::Timeout(format!("not loaded within {} s", OPEN_TIMEOUT.as_secs())))
+            });
+            if started.elapsed() > Duration::from_secs(5) {
+                data::log(&format!("opening {shown} took {} s", started.elapsed().as_secs()));
+            }
+            done
         });
         cx.spawn(async move |this, cx| {
             let done = task.await;
@@ -948,7 +961,8 @@ impl Shell {
         match tool {
             Tool::Data => {
                 let Some(table) = ctx.table(&schema, &name).cloned() else { return };
-                let view = cx.new(|cx| DataTab::new(ctx, table, window, cx));
+                let limit = self.settings.row_limit;
+                let view = cx.new(|cx| DataTab::new(ctx, table, limit, window, cx));
                 self.add_tool(format!("{name} data"), "table", id, view, window, cx);
             }
             Tool::Design | Tool::NewTable => {
@@ -1829,6 +1843,11 @@ impl Shell {
                         let act = match &node {
                             Some(Node::Connection(id)) => Some(Act::Connect(id.clone())),
                             Some(Node::Database { connection, access: true }) => Some(Act::Connect(connection.clone())),
+                            // A table opens as data that can be edited; a view can only be read.
+                            Some(Node::Object { connection, object }) if double && object.kind == ObjectKind::Table => {
+                                let schema = object.schema.clone().unwrap_or_default();
+                                Some(Act::Tool(Tool::Data, connection.clone(), schema, object.name.clone()))
+                            }
                             Some(Node::Object { connection, object }) if double && is_relation(object.kind) => {
                                 Some(Act::SelectTop(connection.clone(), object.clone()))
                             }
@@ -2492,6 +2511,9 @@ fn veil(id: impl Into<ElementId>, cx: &App) -> impl IntoElement {
         |veil, t| veil.opacity(1. - t),
     )
 }
+
+/// Longest wait for a connection and its first object list.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 const FADE: Duration = Duration::from_millis(160);
 

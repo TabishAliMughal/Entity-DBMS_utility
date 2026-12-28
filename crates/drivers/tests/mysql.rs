@@ -99,6 +99,7 @@ async fn server() {
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
 
     common::bound_edits(&db).await;
+    common::grid_save(&db).await;
     common::designer(&db, Some("sqv_sample")).await;
     let base = options.clone();
     common::user_sign_in(&db, "sqv_sample", "sqv_sample.department", async |user, password| {

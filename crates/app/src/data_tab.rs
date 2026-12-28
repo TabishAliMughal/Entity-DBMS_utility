@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,8 +16,10 @@ use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 use crate::query::home;
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
 
-const PAGE: usize = 200;
-const WIDTH: f32 = 170.;
+/// Width of the row-number column.
+const NUMBER: f32 = 56.;
+
+actions!(data, [SaveData]);
 
 /// One pending statement and the row it is about.
 enum Target {
@@ -33,6 +36,11 @@ pub struct DataTab {
     /// The cell the editor sits in.
     editing: Option<(usize, usize)>,
     selected: Option<(usize, usize)>,
+    /// The whole row is selected, by its number.
+    whole_row: bool,
+    widths: Vec<f32>,
+    /// Rows per page; 0 reads everything.
+    page: usize,
     offset: usize,
     more: bool,
     sort: Option<(usize, bool)>,
@@ -41,7 +49,7 @@ pub struct DataTab {
     names: Vec<String>,
     edits: BTreeMap<(usize, usize), Cell>,
     deleted: BTreeSet<usize>,
-    /// Rows already deleted on the server.
+    /// Rows already deleted on the server, where a save cannot be one transaction.
     gone: BTreeSet<usize>,
     added: Vec<Vec<Cell>>,
     /// Edit a table without a key by matching every column.
@@ -72,7 +80,7 @@ fn key_columns(table: &Table) -> Vec<String> {
 }
 
 impl DataTab {
-    pub fn new(ctx: Ctx, table: Table, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(ctx: Ctx, table: Table, page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = tool::input(window, cx, "WHERE condition, for example salary > 1000", "");
         let editor = tool::input(window, cx, "", "");
         let events = vec![
@@ -82,10 +90,10 @@ impl DataTab {
                     this.load(cx);
                 }
             }),
-            cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.commit(cx);
-                }
+            cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.enter(window, cx),
+                InputEvent::Blur => this.commit(cx),
+                _ => {}
             }),
         ];
         let mut tab = Self {
@@ -96,6 +104,9 @@ impl DataTab {
             editor,
             editing: None,
             selected: None,
+            whole_row: false,
+            widths: Vec::new(),
+            page,
             offset: 0,
             more: false,
             sort: None,
@@ -113,8 +124,24 @@ impl DataTab {
             scroll: UniformListScrollHandle::new(),
             _events: events,
         };
+        tab.measure();
         tab.load(cx);
         tab
+    }
+
+    /// Column widths that fit the names and the first rows.
+    fn measure(&mut self) {
+        self.widths = self
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let longest =
+                    self.rows.iter().take(100).filter_map(|r| r.get(i)).map(|v| crate::grid::show(v).chars().count());
+                let chars = longest.max().unwrap_or(0).max(name.chars().count() + 3).clamp(8, 48);
+                chars as f32 * 7.5 + 24.
+            })
+            .collect();
     }
 
     fn pending(&self) -> bool {
@@ -148,8 +175,11 @@ impl DataTab {
             None => key_columns(&self.table).iter().map(|c| dialect.quote(c)).collect::<Vec<_>>().join(", "),
         };
         let filter = tool::text(&self.filter, cx);
-        let query = edit::page(dialect, &self.name(), &filter, &order, self.offset, PAGE + 1);
-        let (connection, offset) = (self.ctx.connection.clone(), self.offset);
+        let (page, offset) = (self.page, self.offset);
+        // One row more tells that there is a next page; `i64::MAX` is every engine's "all".
+        let limit = if page == 0 { i64::MAX as usize } else { page + 1 };
+        let query = edit::page(dialect, &self.name(), &filter, &order, offset, limit);
+        let connection = self.ctx.connection.clone();
         self.busy = true;
         self.editing = None;
         (self.message, self.failed) = (String::new(), false);
@@ -161,7 +191,7 @@ impl DataTab {
                 let mut data: DataSet = tool::fetch(connection.driver.as_ref(), &query).await?;
                 // shortcut: ODBC has no common paging, so earlier pages are read and dropped.
                 if dialect == Dialect::Ansi {
-                    data.rows = data.rows.into_iter().skip(offset).take(PAGE + 1).collect();
+                    data.rows = data.rows.into_iter().skip(offset).take(limit).collect();
                 }
                 Ok(data)
             },
@@ -169,14 +199,17 @@ impl DataTab {
                 this.busy = false;
                 match result {
                     Ok(mut data) => {
-                        this.more = data.rows.len() > PAGE;
-                        data.rows.truncate(PAGE);
+                        this.more = this.page > 0 && data.rows.len() > this.page;
+                        if this.more {
+                            data.rows.truncate(this.page);
+                        }
                         if !data.columns.is_empty() {
                             this.names = data.columns.into_iter().map(|c| c.name).collect();
                         }
                         this.rows = data.rows;
                         this.gone.clear();
                         this.selected = None;
+                        this.measure();
                         this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Err(e) => (this.message, this.failed) = (e.to_string(), true),
@@ -260,8 +293,176 @@ impl DataTab {
         cx.notify();
     }
 
+    /// Enter keeps the value; in the last new row it also starts the next one.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, _)) = self.editing else { return };
+        self.commit(cx);
+        let new = row.checked_sub(self.rows.len()).and_then(|i| self.added.get(i).map(|r| (i, r)));
+        if let Some((i, values)) = new
+            && i + 1 == self.added.len()
+            && values.iter().any(Option::is_some)
+        {
+            let next = row + 1;
+            self.add_row(Vec::new(), cx);
+            let first = self.first_typed();
+            self.selected = Some((next, first));
+            self.start_edit(next, first, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// The first column the server does not fill by itself.
+    fn first_typed(&self) -> usize {
+        let typed = |name: &String| !self.table.columns.iter().any(|c| c.name == *name && c.auto_increment);
+        self.names.iter().position(typed).unwrap_or(0)
+    }
+
+    /// Tab goes on to the next cell of the row.
+    fn next_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.editing else { return };
+        self.commit(cx);
+        let column = (column + 1) % self.names.len().max(1);
+        self.selected = Some((row, column));
+        self.start_edit(row, column, window, cx);
+    }
+
+    fn select(&mut self, row: usize, column: usize, whole: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(cx);
+        self.selected = Some((row, column));
+        self.whole_row = whole;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The row as the grid's copy formats take it.
+    fn one_row(&self, row: usize) -> crate::grid::Grid {
+        let column = |name: &String| sqv_core::ResultColumn { name: name.clone(), data_type: String::new() };
+        let values = (0..self.names.len()).map(|c| self.cell(row, c).unwrap_or(Value::Null)).collect();
+        let mut grid = crate::grid::Grid::default();
+        let data = crate::grid::Data { columns: self.names.iter().map(column).collect(), rows: vec![values] };
+        grid.set(std::sync::Arc::new(data));
+        grid
+    }
+
+    fn copy(&self, text: Option<String>, cx: &mut Context<Self>) {
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn copy_all(&self, cx: &mut Context<Self>) {
+        let mut lines = vec![self.names.join("\t")];
+        lines.extend(self.shown().into_iter().filter_map(|row| self.one_row(row).row_tsv(0)));
+        self.copy(Some(lines.join("\n")), cx);
+    }
+
+    fn insert_text(&self, row: usize) -> String {
+        let cells: Vec<Cell> = (0..self.names.len()).map(|c| self.cell(row, c)).collect();
+        let cells: Vec<(&str, &Cell)> = self.names.iter().map(String::as_str).zip(&cells).collect();
+        let d = self.ctx.dialect;
+        format!("{};", edit::insert(d, &self.name(), &self.table.columns, &cells).script(d))
+    }
+
+    /// A new row with the values of this one, without what the server fills by itself.
+    fn duplicate(&mut self, row: usize, cx: &mut Context<Self>) {
+        let values = self
+            .names
+            .iter()
+            .enumerate()
+            .map(|(c, name)| {
+                let filled =
+                    self.table.columns.iter().any(|x| x.name == *name && (x.auto_increment || x.generated.is_some()));
+                if filled { None } else { self.cell(row, c) }
+            })
+            .collect();
+        self.add_row(values, cx);
+    }
+
+    /// Drops the pending changes of one row.
+    fn revert(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.editing = None;
+        if let Some(added) = row.checked_sub(self.rows.len()) {
+            if added < self.added.len() {
+                self.added.remove(added);
+                self.selected = None;
+            }
+        } else {
+            self.edits.retain(|k, _| k.0 != row);
+            self.deleted.remove(&row);
+        }
+        self.changed(cx);
+    }
+
+    /// The original values that identify a loaded row.
+    fn key_of(&self, row: usize) -> Vec<(&str, &Value)> {
+        let mut key = key_columns(&self.table);
+        if key.is_empty() {
+            key.clone_from(&self.names);
+        }
+        self.names.iter().zip(&self.rows[row]).filter(|(n, _)| key.contains(n)).map(|(n, v)| (n.as_str(), v)).collect()
+    }
+
+    /// Reads one row again, dropping its pending changes.
+    fn reload_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if row >= self.rows.len() {
+            return;
+        }
+        let dialect = self.ctx.dialect;
+        let query = edit::row(dialect, &self.name(), &self.table.columns, &self.key_of(row)).script(dialect);
+        let connection = self.ctx.connection.clone();
+        self.busy = true;
+        tool::run(cx, async move { tool::fetch(connection.driver.as_ref(), &query).await }, move |this, result, cx| {
+            this.busy = false;
+            match result.map(|data: DataSet| data.rows.into_iter().next()) {
+                Ok(Some(found)) => {
+                    if let Some(slot) = this.rows.get_mut(row) {
+                        *slot = found;
+                    }
+                    this.revert(row, cx);
+                    (this.message, this.failed) = ("Row read again.".into(), false);
+                }
+                Ok(None) => (this.message, this.failed) = ("The row is no longer there.".into(), true),
+                Err(e) => (this.message, this.failed) = (e.to_string(), true),
+            }
+        });
+        cx.notify();
+    }
+
+    fn row_menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let tab = this.read(cx);
+        let Some((row, column)) = tab.selected else { return menu };
+        let loaded = row < tab.rows.len();
+        let changed = !loaded || tab.deleted.contains(&row) || tab.edits.keys().any(|k| k.0 == row);
+        let locked = tab.locked().is_some();
+        let item = |label: &str, on: bool, run: fn(&mut Self, usize, usize, &mut Window, &mut Context<Self>)| {
+            let this = this.clone();
+            PopupMenuItem::new(label.to_owned()).disabled(!on).on_click(move |_, window, cx| {
+                this.update(cx, |tab, cx| run(tab, row, column, window, cx));
+            })
+        };
+        let delete = if tab.deleted.contains(&row) { "Undo delete" } else { "Delete row" };
+        menu.item(item("Copy cell", true, |t, r, c, _, cx| {
+            let text = t.cell(r, c).map(|v| plain(&v).unwrap_or_else(|| "NULL".into()));
+            t.copy(text, cx);
+        }))
+        .item(item("Copy row", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_tsv(0), cx)))
+        .item(item("Copy row as JSON", true, |t, r, _, _, cx| t.copy(t.one_row(r).row_json(0), cx)))
+        .item(item("Copy row as INSERT", true, |t, r, _, _, cx| t.copy(Some(t.insert_text(r)), cx)))
+        .item(item("Copy all rows", true, |t, _, _, _, cx| t.copy_all(cx)))
+        .separator()
+        .item(item("Reload row", loaded, |t, r, _, _, cx| t.reload_row(r, cx)))
+        .item(item("Reload table", !tab.pending(), |t, _, _, _, cx| t.load(cx)))
+        .separator()
+        .item(item("Edit cell", !locked, |t, r, c, window, cx| t.start_edit(r, c, window, cx)))
+        .item(item("Set NULL", !locked, |t, r, c, _, cx| t.set(r, c, Some(Value::Null), cx)))
+        .item(item("Duplicate row", !tab.ctx.read_only, |t, r, _, _, cx| t.duplicate(r, cx)))
+        .item(item("Revert row", changed, |t, r, _, _, cx| t.revert(r, cx)))
+        .item(item(delete, !locked || !loaded, |t, _, _, _, cx| t.delete_row(cx)))
+    }
+
     fn add_row(&mut self, values: Vec<Cell>, cx: &mut Context<Self>) {
-        if self.ctx.read_only || self.ctx.dialect == Dialect::ClickHouse {
+        if !self.insertable() {
             (self.message, self.failed) = (self.locked().unwrap_or_default().into(), true);
         } else {
             let mut row = values;
@@ -304,17 +505,6 @@ impl DataTab {
         }
     }
 
-    fn copy_row(&mut self, cx: &mut Context<Self>) {
-        let Some((row, _)) = self.selected else { return };
-        let line: Vec<String> = (0..self.names.len())
-            .map(|c| match self.cell(row, c) {
-                None => String::new(),
-                Some(v) => plain(&v).unwrap_or_else(|| "NULL".into()).replace(['\t', '\r', '\n'], " "),
-            })
-            .collect();
-        cx.write_to_clipboard(ClipboardItem::new_string(line.join("\t")));
-    }
-
     fn load_file(&mut self, cx: &mut Context<Self>) {
         let Some((row, column)) = self.selected else { return };
         let chosen =
@@ -351,23 +541,11 @@ impl DataTab {
 
     fn statements(&self) -> Vec<(Target, Statement)> {
         let d = self.ctx.dialect;
-        let mut key = key_columns(&self.table);
-        if key.is_empty() {
-            key = self.names.clone();
-        }
         let name = self.name();
         let columns = &self.table.columns;
-        let key_of = |row: usize| -> Vec<(&str, &Value)> {
-            self.names
-                .iter()
-                .zip(&self.rows[row])
-                .filter(|(n, _)| key.contains(n))
-                .map(|(n, v)| (n.as_str(), v))
-                .collect()
-        };
         let mut out = Vec::new();
         for &row in &self.deleted {
-            out.push((Target::Delete(row), edit::delete(d, &name, columns, &key_of(row))));
+            out.push((Target::Delete(row), edit::delete(d, &name, columns, &self.key_of(row))));
         }
         let rows: BTreeSet<usize> = self.edits.keys().map(|k| k.0).filter(|r| !self.deleted.contains(r)).collect();
         for row in rows {
@@ -376,64 +554,55 @@ impl DataTab {
                 .range((row, 0)..(row + 1, 0))
                 .filter_map(|(&(_, c), v)| Some((self.names.get(c)?.as_str(), v)))
                 .collect();
-            out.push((Target::Update(row), edit::update(d, &name, columns, &set, &key_of(row))));
+            out.push((Target::Update(row), edit::update(d, &name, columns, &set, &self.key_of(row))));
         }
-        for (i, row) in self.added.iter().enumerate() {
+        // A new row nothing was typed into is not sent.
+        for (i, row) in self.added.iter().enumerate().filter(|(_, r)| r.iter().any(Option::is_some)) {
             let cells: Vec<(&str, &Cell)> = self.names.iter().map(String::as_str).zip(row).collect();
             out.push((Target::Insert(i), edit::insert(d, &name, columns, &cells)));
         }
         out
     }
 
-    /// Runs the pending statements one by one and stops at the first that fails; the ones that
-    /// worked are taken off the list, the rest stay.
+    /// Saves every pending change as one transaction.
     fn apply(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
         if let Err(e) = self.ctx.writable() {
             (self.message, self.failed) = (e.to_string(), true);
             return;
         }
-        let statements = self.statements();
-        let connection = self.ctx.connection.clone();
+        let (targets, statements): (Vec<Target>, Vec<Statement>) = self.statements().into_iter().unzip();
+        if statements.is_empty() {
+            self.discard(cx);
+            return;
+        }
+        let (connection, dialect) = (self.ctx.connection.clone(), self.ctx.dialect);
         self.busy = true;
         tool::run(
             cx,
-            async move {
-                let mut done = Vec::new();
-                let mut error = None;
-                for (target, statement) in statements {
-                    let outcome =
-                        connection.driver.execute_bound(&statement.sql, &statement.params).await.and_then(|r| {
-                            match target {
-                                Target::Update(_) | Target::Delete(_) if r.rows_affected == 0 => {
-                                    Err(DbError::Other("no row matched; it was changed or removed meanwhile".into()))
-                                }
-                                _ => Ok(()),
-                            }
-                        });
-                    match outcome {
-                        Ok(()) => done.push(target),
-                        Err(e) => {
-                            let row = match target {
-                                Target::Update(r) | Target::Delete(r) => format!("row {}", r + 1),
-                                Target::Insert(i) => format!("new row {}", i + 1),
-                            };
-                            error = Some(format!("Failed on {row}: {e}"));
-                            break;
-                        }
-                    }
-                }
-                Ok((done, error))
-            },
+            async move { Ok(save(connection.driver.as_ref(), dialect, &statements).await) },
             |this, result, cx| {
                 this.busy = false;
+                let count = targets.len();
                 let (done, error) = match result {
-                    Ok(found) => found,
-                    Err(e) => (Vec::new(), Some(e.to_string())),
+                    Ok(Ok(())) => (count, None),
+                    Ok(Err((index, done, e))) => {
+                        let row = match targets.get(index) {
+                            Some(Target::Update(r) | Target::Delete(r)) => format!("row {}", this.offset + r + 1),
+                            Some(Target::Insert(i)) => format!("new row {}", i + 1),
+                            None => "the changes".into(),
+                        };
+                        let kept = if done == 0 {
+                            "Nothing was saved.".to_owned()
+                        } else {
+                            format!("{done} changes before it were saved; this engine has no transaction here.")
+                        };
+                        (done, Some(format!("Failed on {row}: {e}. {kept}")))
+                    }
+                    Err(e) => (0, Some(e.to_string())),
                 };
-                let count = done.len();
-                let mut inserted = 0;
-                for target in done {
+                let mut inserted = Vec::new();
+                for target in targets.into_iter().take(done) {
                     match target {
                         Target::Delete(row) => {
                             this.deleted.remove(&row);
@@ -451,17 +620,23 @@ impl DataTab {
                                 }
                             }
                         }
-                        Target::Insert(_) => inserted += 1,
+                        Target::Insert(i) => inserted.push(i),
                     }
                 }
-                this.added.drain(..inserted);
-                this.changed(cx);
+                for i in inserted.into_iter().rev() {
+                    this.added.remove(i);
+                }
                 match error {
-                    Some(error) => (this.message, this.failed) = (error, true),
+                    Some(error) => {
+                        this.changed(cx);
+                        (this.message, this.failed) = (error, true);
+                    }
                     None => {
+                        this.added.clear();
+                        this.changed(cx);
                         // Defaults and generated values show only after reading again.
                         this.load(cx);
-                        this.message = format!("Applied {count} changes.");
+                        this.message = format!("Saved {count} changes.");
                     }
                 }
             },
@@ -477,42 +652,46 @@ impl DataTab {
         self.changed(cx);
     }
 
-    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let shown = self.shown();
         let theme = cx.theme().clone();
+        let this = cx.entity();
         range
-            .filter_map(|i| shown.get(i).copied())
-            .map(|row| {
+            .map(|i| {
+                let Some(&row) = shown.get(i) else { return self.insert_row(cx) };
                 let new = row >= self.rows.len();
                 let deleted = self.deleted.contains(&row);
+                let marked = self.whole_row && self.selected.is_some_and(|(r, _)| r == row);
                 let number = if new { "new".to_owned() } else { (self.offset + row + 1).to_string() };
                 let cells = (0..self.names.len()).map(|column| {
                     let cell = self.cell(row, column);
                     let null = matches!(cell, Some(Value::Null) | None);
-                    let text = match &cell {
-                        None => "default".to_owned(),
-                        Some(v) => plain(v).map_or_else(
-                            || "NULL".into(),
-                            |t| t.chars().take(100).map(|c| if c.is_control() { ' ' } else { c }).collect(),
-                        ),
-                    };
-                    let selected = self.selected == Some((row, column));
+                    let right =
+                        matches!(cell, Some(Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_)));
+                    let text = cell.as_ref().map_or_else(|| "default".to_owned(), crate::grid::show);
+                    let selected = !self.whole_row && self.selected == Some((row, column));
                     let edited = self.edits.contains_key(&(row, column));
                     div()
                         .id(("cell", row * self.names.len() + column))
-                        .w(px(WIDTH))
+                        .w(px(self.widths.get(column).copied().unwrap_or(120.)))
                         .h_full()
                         .flex_none()
                         .px_2()
                         .flex()
                         .items_center()
+                        .when(right, |d| d.justify_end())
                         .border_r_1()
-                        .border_color(theme.border)
+                        .border_color(theme.table_row_border)
                         .when(edited, |d| d.bg(theme.primary.opacity(0.22)))
                         .when(selected, |d| d.bg(theme.list_active).border_1().border_color(theme.primary))
                         .map(|d| {
                             if self.editing == Some((row, column)) {
-                                d.px_0().child(Input::new(&self.editor).small())
+                                d.px_0()
+                                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                        cx.stop_propagation();
+                                        this.next_cell(window, cx);
+                                    }))
+                                    .child(Input::new(&self.editor).small())
                             } else {
                                 d.child(
                                     div()
@@ -523,20 +702,44 @@ impl DataTab {
                                 )
                             }
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                let whole = this.whole_row && this.selected.is_some_and(|(r, _)| r == row);
+                                this.select(row, column, whole, window, cx);
+                            }),
+                        )
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                             if this.editing == Some((row, column)) {
                                 return;
                             }
-                            this.selected = Some((row, column));
+                            this.select(row, column, false, window, cx);
                             if event.click_count() == 2 {
                                 this.start_edit(row, column, window, cx);
-                            } else {
-                                this.commit(cx);
-                                this.focus.focus(window, cx);
-                                cx.notify();
                             }
                         }))
                 });
+                let number = div()
+                    .id(("number", row))
+                    .w(px(NUMBER))
+                    .h_full()
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .border_r_1()
+                    .border_color(theme.table_row_border)
+                    .bg(if marked { theme.primary.opacity(0.35) } else { theme.muted })
+                    .text_color(theme.muted_foreground)
+                    .child(number)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| this.select(row, 0, true, window, cx)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(row, 0, true, window, cx)));
+                let this = this.clone();
                 h_flex()
                     .id(("row", row))
                     .h(px(28.))
@@ -544,14 +747,106 @@ impl DataTab {
                     .font_family(theme.mono_font_family.clone())
                     .text_size(px(12.5))
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.table_row_border)
+                    .when(i % 2 == 1, |d| d.bg(theme.muted.opacity(0.35)))
+                    .hover(|d| d.bg(theme.list_hover))
                     .when(new, |d| d.bg(theme.success.opacity(0.15)))
                     .when(deleted, |d| d.bg(theme.danger.opacity(0.2)))
-                    .child(div().w(px(56.)).flex_none().px_2().text_color(theme.muted_foreground).child(number))
+                    .when(marked, |d| d.bg(theme.list_active))
+                    .child(number)
                     .children(cells)
+                    .context_menu(move |menu, _, cx| Self::row_menu(&this, menu, cx))
+                    .into_any_element()
             })
             .collect()
     }
+
+    /// The empty row at the end: a double click in it, or a click on its mark, starts a new one.
+    fn insert_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let cells = (0..self.names.len()).map(|column| {
+            div()
+                .id(("insert", column))
+                .w(px(self.widths.get(column).copied().unwrap_or(120.)))
+                .h_full()
+                .flex_none()
+                .border_r_1()
+                .border_color(theme.table_row_border)
+                .on_click(cx.listener(move |this, _, window, cx| this.begin_row(column, window, cx)))
+        });
+        h_flex()
+            .id("insert-row")
+            .h(px(28.))
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.table_row_border)
+            .child(
+                div()
+                    .id("insert-mark")
+                    .w(px(NUMBER))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px_2()
+                    .bg(theme.muted)
+                    .text_color(theme.primary)
+                    .cursor_pointer()
+                    .child("+")
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_row(this.first_typed(), window, cx))),
+            )
+            .children(cells)
+            .into_any_element()
+    }
+
+    fn begin_row(&mut self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(cx);
+        let row = self.rows.len() + self.added.len();
+        self.add_row(Vec::new(), cx);
+        if row < self.rows.len() + self.added.len() {
+            self.selected = Some((row, column));
+            self.whole_row = false;
+            self.start_edit(row, column, window, cx);
+        }
+    }
+
+    /// Whether rows can be added: a table without a key still takes new ones.
+    fn insertable(&self) -> bool {
+        !self.ctx.read_only && self.ctx.dialect != Dialect::ClickHouse
+    }
+}
+
+/// Runs the statements in one transaction where a session can; else one by one. The error holds
+/// the failed statement, how many before it stayed, and why.
+async fn save(
+    driver: &dyn sqv_core::Driver,
+    dialect: Dialect,
+    statements: &[Statement],
+) -> Result<(), (usize, usize, DbError)> {
+    match driver.session().await {
+        Ok(mut session) => {
+            let done = edit::save(session.as_mut(), dialect, statements, false).await;
+            let _ = session.finish().await;
+            match done {
+                Err((_, DbError::Unsupported(_))) => {}
+                done => return done.map_err(|(i, e)| (i, 0, e)),
+            }
+        }
+        Err(DbError::Unsupported(_)) => {}
+        Err(e) => return Err((0, 0, e)),
+    }
+    for (i, statement) in statements.iter().enumerate() {
+        let done = driver.execute_bound(&statement.sql, &statement.params).await;
+        match done {
+            Ok(r) if r.rows_affected == 0 && !statement.sql.starts_with("INSERT") => {
+                return Err((i, i, edit::missed()));
+            }
+            Ok(_) => {}
+            Err(e) => return Err((i, i, e)),
+        }
+    }
+    Ok(())
 }
 
 impl Render for DataTab {
@@ -575,14 +870,17 @@ impl Render for DataTab {
                 icon_button("previous", "arrow-left", "Previous page")
                     .disabled(!idle || pending || self.offset == 0)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.offset = this.offset.saturating_sub(PAGE);
+                        this.offset = this.offset.saturating_sub(this.page);
                         this.load(cx);
                     })),
             )
-            .child(div().text_xs().child(format!("Page {}", self.offset / PAGE + 1)))
+            .child(div().text_xs().child(match self.page {
+                0 => "All rows".to_owned(),
+                page => format!("Page {}", self.offset / page + 1),
+            }))
             .child(icon_button("next", "arrow-right", "Next page").disabled(!idle || pending || !self.more).on_click(
                 cx.listener(|this, _, _, cx| {
-                    this.offset += PAGE;
+                    this.offset += this.page;
                     this.load(cx);
                 }),
             ))
@@ -592,7 +890,11 @@ impl Render for DataTab {
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             );
         let second = tool::bar(cx)
-            .child(button("add", "Add row").on_click(cx.listener(|this, _, _, cx| this.add_row(Vec::new(), cx))))
+            .child(button("add", "Add row").disabled(!self.insertable()).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.begin_row(this.first_typed(), window, cx);
+                },
+            )))
             .child(
                 button("delete", "Delete row")
                     .disabled(!selected)
@@ -619,11 +921,6 @@ impl Render for DataTab {
                         }
                     })),
             )
-            .child(
-                button("copy", "Copy row")
-                    .disabled(!selected)
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_row(cx))),
-            )
             .child(button("paste", "Paste rows").on_click(cx.listener(|this, _, _, cx| this.paste(cx))))
             .child(
                 button("load-file", "Load file")
@@ -637,7 +934,7 @@ impl Render for DataTab {
             )
             .child(div().flex_1())
             .child(
-                button("apply", &format!("Apply ({changes})"))
+                button("apply", &format!("Save ({changes})"))
                     .primary()
                     .disabled(!idle || !pending)
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
@@ -653,7 +950,7 @@ impl Render for DataTab {
                     .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
             );
 
-        let total = 56. + WIDTH * self.names.len() as f32;
+        let total = NUMBER + self.widths.iter().sum::<f32>();
         let header = h_flex()
             .h(px(30.))
             .flex_none()
@@ -661,7 +958,7 @@ impl Render for DataTab {
             .border_color(cx.theme().border)
             .bg(cx.theme().muted)
             .text_sm()
-            .child(div().w(px(56.)).flex_none().px_2().child("#"))
+            .child(div().w(px(NUMBER)).flex_none().px_2().flex().justify_end().child("#"))
             .children(self.names.iter().enumerate().map(|(i, name)| {
                 let mark = match self.sort {
                     Some((c, false)) if c == i => "  ▲",
@@ -670,7 +967,7 @@ impl Render for DataTab {
                 };
                 div()
                     .id(("head", i))
-                    .w(px(WIDTH))
+                    .w(px(self.widths.get(i).copied().unwrap_or(120.)))
                     .flex_none()
                     .px_2()
                     .truncate()
@@ -679,7 +976,7 @@ impl Render for DataTab {
                     .child(format!("{name}{mark}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.pending() {
-                            (this.message, this.failed) = ("Apply or discard before sorting.".into(), true);
+                            (this.message, this.failed) = ("Save or discard before sorting.".into(), true);
                             cx.notify();
                             return;
                         }
@@ -693,16 +990,23 @@ impl Render for DataTab {
                     }))
             }));
         let count = self.shown().len();
-        let list = uniform_list("rows", count, cx.processor(Self::render_rows)).flex_1().track_scroll(&self.scroll);
+        let ghost = usize::from(self.insertable());
+        let list =
+            uniform_list("rows", count + ghost, cx.processor(Self::render_rows)).flex_1().track_scroll(&self.scroll);
         let message = if self.message.is_empty() {
-            let note = locked.map_or("Double-click a cell to edit it.".to_owned(), str::to_owned);
+            let note = locked.map_or(
+                "Double-click a cell to edit it, or the last row to add one. Right-click for more.".to_owned(),
+                str::to_owned,
+            );
             format!("{count} rows. {}", if self.busy { "Working…".to_owned() } else { note })
         } else {
             self.message.clone()
         };
         v_flex()
             .size_full()
+            .key_context("Data")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &SaveData, _, cx| this.apply(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.editing.take().is_some() {
                     cx.notify();

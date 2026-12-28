@@ -160,6 +160,7 @@ async fn read(
     let mut stream = conn.simple_query(script).await?;
     let (mut sets, mut in_count, mut affected) = (0, false, 0);
     let mut chunk = Vec::new();
+    let mut flushed = std::time::Instant::now();
     while let Some(item) = stream.try_next().await? {
         match item {
             QueryItem::Metadata(meta) => {
@@ -187,7 +188,12 @@ async fn read(
                 // Only the first result set is shown.
                 } else if sets == 1 {
                     chunk.push(decode(row).map_err(|e| Error::Conversion(e.to_string().into()))?);
-                    if chunk.len() >= size && out.send(Batch::Rows(std::mem::take(&mut chunk))).await.is_err() {
+                    // A slow query shows what has arrived.
+                    let due = chunk.len() >= size || flushed.elapsed() >= crate::common::FLUSH;
+                    if due {
+                        flushed = std::time::Instant::now();
+                    }
+                    if due && out.send(Batch::Rows(std::mem::take(&mut chunk))).await.is_err() {
                         return Ok(false);
                     }
                 }
@@ -285,6 +291,25 @@ fn action(code: Option<u64>) -> FkAction {
     }
 }
 
+fn owned(params: &[Value]) -> Vec<Box<dyn ToSql>> {
+    params
+        .iter()
+        .map(|value| -> Box<dyn ToSql> {
+            match value {
+                Value::Null => Box::new(None::<String>),
+                Value::Bool(v) => Box::new(*v),
+                Value::Int(v) => Box::new(*v),
+                Value::UInt(v) => {
+                    i64::try_from(*v).map_or_else(|_| Box::new(v.to_string()) as Box<dyn ToSql>, |v| Box::new(v))
+                }
+                Value::Float(v) => Box::new(*v),
+                Value::Bytes(v) => Box::new(v.clone()),
+                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => Box::new(v.clone()),
+            }
+        })
+        .collect()
+}
+
 struct MsSqlSession {
     config: Config,
     timeout: Duration,
@@ -303,6 +328,18 @@ impl MsSqlSession {
 
 #[async_trait]
 impl Session for MsSqlSession {
+    async fn execute_bound(&mut self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let owned = owned(params);
+        let borrowed: Vec<&dyn ToSql> = owned.iter().map(AsRef::as_ref).collect();
+        let mut conn = self.take().await?;
+        let done = conn.execute(sql, &borrowed).await.map(|r| r.total()).map_err(map_err);
+        // A broken connection is dropped, which rolls back.
+        if !matches!(done, Err(DbError::Connect(_) | DbError::Tls(_))) {
+            self.conn = Some(conn);
+        }
+        Ok(ExecResult { rows_affected: done? })
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
         let (out, mut incoming) = mpsc::channel(4);
         let drain = async move {
@@ -559,22 +596,7 @@ impl Driver for MsSqlDriver {
     }
 
     async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
-        let owned: Vec<Box<dyn ToSql>> = params
-            .iter()
-            .map(|value| -> Box<dyn ToSql> {
-                match value {
-                    Value::Null => Box::new(None::<String>),
-                    Value::Bool(v) => Box::new(*v),
-                    Value::Int(v) => Box::new(*v),
-                    Value::UInt(v) => {
-                        i64::try_from(*v).map_or_else(|_| Box::new(v.to_string()) as Box<dyn ToSql>, |v| Box::new(v))
-                    }
-                    Value::Float(v) => Box::new(*v),
-                    Value::Bytes(v) => Box::new(v.clone()),
-                    Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => Box::new(v.clone()),
-                }
-            })
-            .collect();
+        let owned = owned(params);
         let borrowed: Vec<&dyn ToSql> = owned.iter().map(AsRef::as_ref).collect();
         let mut conn = self.conn().await?;
         let done = conn.execute(sql, &borrowed).await.map(|r| r.total()).map_err(map_err);

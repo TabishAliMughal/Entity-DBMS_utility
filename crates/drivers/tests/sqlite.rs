@@ -273,6 +273,7 @@ async fn a_session_keeps_its_transaction_and_reports_batches() {
 #[tokio::test]
 async fn edits_bind_their_values() {
     common::bound_edits(&open(Path::new(":memory:")).await).await;
+    common::grid_save(&open(&common::scratch("grid.db")).await).await;
 }
 
 #[tokio::test]

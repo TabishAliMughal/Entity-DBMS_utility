@@ -21,6 +21,7 @@ mod structure;
 mod system;
 mod theme;
 mod tool;
+mod watchdog;
 mod wizard;
 mod workbench;
 
@@ -58,6 +59,7 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
         shell::bind_keys(cx);
+        watchdog::start(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
             window_min_size: Some(size(px(900.), px(560.))),

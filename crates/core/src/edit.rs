@@ -1,7 +1,7 @@
 //! SQL for the data editor, the table designer, schema comparison and data search.
 
 use crate::transfer::{literal, plain};
-use crate::{Column, Dialect, ForeignKey, Index, SchemaChange, Table, TableAction, Value};
+use crate::{Column, DbError, Dialect, ForeignKey, Index, SchemaChange, Session, Table, TableAction, Value};
 
 /// A cell to write; `None` asks for the column default.
 pub type Cell = Option<Value>;
@@ -154,6 +154,73 @@ pub fn delete(d: Dialect, table: &str, columns: &[Column], key: &[(&str, &Value)
     let mut bind = Binder { d, columns, params: Vec::new() };
     let condition = bind.condition(key);
     bind.finish(format!("DELETE FROM {table} WHERE {condition}"))
+}
+
+/// The statement that reads one row again by its key.
+pub fn row(d: Dialect, table: &str, columns: &[Column], key: &[(&str, &Value)]) -> Statement {
+    let mut bind = Binder { d, columns, params: Vec::new() };
+    let condition = bind.condition(key);
+    bind.finish(format!("SELECT * FROM {table} WHERE {condition}"))
+}
+
+/// How a transaction is opened; `None` where the first statement opens it by itself.
+pub fn begin(d: Dialect) -> Option<&'static str> {
+    match d {
+        // Oracle opens one by itself; ClickHouse has none, and ODBC no common statement for it.
+        Dialect::Oracle | Dialect::ClickHouse | Dialect::Ansi => None,
+        Dialect::MsSql => Some("BEGIN TRANSACTION"),
+        _ => Some("BEGIN"),
+    }
+}
+
+/// Runs data changes on `session` as one unit: in a transaction of its own, or under a savepoint
+/// when `open` says the user's transaction is running, which is then left open either way.
+/// The error names the statement that failed, counted from 0.
+pub async fn save(
+    session: &mut dyn Session,
+    d: Dialect,
+    statements: &[Statement],
+    open: bool,
+) -> std::result::Result<(), (usize, DbError)> {
+    let at = |i| move |e| (i, e);
+    let (start, keep, undo) = match (open, d) {
+        (false, _) => (begin(d), Some("COMMIT"), Some("ROLLBACK")),
+        // DuckDB has no savepoints: a failed statement aborts the whole transaction there.
+        (true, Dialect::DuckDb | Dialect::Ansi) => (None, None, None),
+        (true, Dialect::MsSql) => (Some("SAVE TRANSACTION sqv_save"), None, Some("ROLLBACK TRANSACTION sqv_save")),
+        (true, Dialect::Oracle) => (Some("SAVEPOINT sqv_save"), None, Some("ROLLBACK TO SAVEPOINT sqv_save")),
+        (true, _) => {
+            (Some("SAVEPOINT sqv_save"), Some("RELEASE SAVEPOINT sqv_save"), Some("ROLLBACK TO SAVEPOINT sqv_save"))
+        }
+    };
+    if let Some(start) = start {
+        session.execute(start).await.map_err(at(0))?;
+    }
+    let mut outcome = Ok(());
+    for (i, statement) in statements.iter().enumerate() {
+        outcome = match session.execute_bound(&statement.sql, &statement.params).await {
+            Ok(done) if done.rows_affected == 0 && !statement.sql.starts_with("INSERT") => Err((i, missed())),
+            Ok(_) => Ok(()),
+            Err(e) => Err((i, e)),
+        };
+        if outcome.is_err() {
+            break;
+        }
+    }
+    match (&outcome, keep, undo) {
+        (Ok(()), Some(keep), _) => outcome = session.execute(keep).await.map(drop).map_err(at(0)),
+        (Err(_), _, Some(undo)) => {
+            // The statement's error says more than a failing rollback would.
+            let _ = session.execute(undo).await;
+        }
+        _ => {}
+    }
+    outcome
+}
+
+/// An update or delete that found nothing.
+pub fn missed() -> DbError {
+    DbError::Other("no row matched; it was changed or removed meanwhile".into())
 }
 
 /// One page of a table. `filter` is a condition the user wrote; `order` is already quoted.

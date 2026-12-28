@@ -281,3 +281,42 @@ pub async fn user_sign_in(
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     run(UserAction::Drop).await;
 }
+
+/// The data grid's Save: all or nothing on its own, and a savepoint inside the user's
+/// transaction. Makes and drops `sqv_grid`.
+pub async fn grid_save(driver: &dyn Driver) {
+    let d = driver.kind().dialect();
+    let _ = driver.execute("DROP TABLE sqv_grid").await;
+    driver.execute("CREATE TABLE sqv_grid (id int NOT NULL PRIMARY KEY, name varchar(50))").await.unwrap();
+    let catalog = driver.catalog(&Scope::default()).await.unwrap();
+    let columns = table(&catalog, "sqv_grid").columns.clone();
+    let insert = |id: i64, name: &str| {
+        let (id, name) = (Some(Value::Int(id)), Some(Value::Text(name.into())));
+        edit::insert(d, "sqv_grid", &columns, &[("id", &id), ("name", &name)])
+    };
+    let rows = async || all(driver, "SELECT id FROM sqv_grid ORDER BY id").await.len();
+
+    let mut session = driver.session().await.unwrap();
+    edit::save(session.as_mut(), d, &[insert(1, "a"), insert(2, "b")], false).await.unwrap();
+    assert_eq!(rows().await, 2);
+    let failed = edit::save(session.as_mut(), d, &[insert(3, "c"), insert(1, "again")], false).await;
+    assert_eq!(failed.unwrap_err().0, 1);
+    assert_eq!(rows().await, 2, "a failed save leaves nothing behind");
+    let (id, name) = (Value::Int(99), Some(Value::Text("x".into())));
+    let gone = edit::update(d, "sqv_grid", &columns, &[("name", &name)], &[("id", &id)]);
+    assert!(edit::save(session.as_mut(), d, &[gone], false).await.is_err());
+
+    session.execute(edit::begin(d).unwrap()).await.unwrap();
+    edit::save(session.as_mut(), d, &[insert(4, "d")], true).await.unwrap();
+    // DuckDB has no savepoints, and PostgreSQL needs one to go on after an error.
+    if d != Dialect::DuckDb {
+        assert!(edit::save(session.as_mut(), d, &[insert(5, "e"), insert(4, "again")], true).await.is_err());
+        let held = batches(session.as_mut(), "SELECT id FROM sqv_grid").await;
+        let held: usize = held.iter().map(|b| if let Batch::Rows(r) = b { r.len() } else { 0 }).sum();
+        assert_eq!(held, 3, "the user's transaction keeps what was saved before the failure");
+    }
+    session.execute("ROLLBACK").await.unwrap();
+    assert_eq!(rows().await, 2, "nothing was committed for the user");
+    session.finish().await.unwrap();
+    driver.execute("DROP TABLE sqv_grid").await.unwrap();
+}

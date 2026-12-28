@@ -155,6 +155,9 @@ impl Drop for Running {
     }
 }
 
+/// How long fetched rows may wait for a chunk to fill.
+pub const FLUSH: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Streams `sql` on the leased connection `$lease` in chunks of `$opts.chunk_rows`.
 /// A macro because the sqlx executor bounds cannot be written once for all databases.
 macro_rules! row_stream {
@@ -215,13 +218,28 @@ macro_rules! session_query {
         let mut columns_sent = false;
         let mut affected = 0;
         let mut chunk = Vec::with_capacity(size.min(1000));
+        let mut flushed = std::time::Instant::now();
         {
             let mut items = sqlx::raw_sql(sqlx::AssertSqlSafe($sql.to_owned())).fetch_many(&mut **$conn);
             loop {
                 if cancel.is_cancelled() {
                     return Err(DbError::Cancelled);
                 }
-                match items.try_next().await.map_err($crate::common::map_err)? {
+                // Rows that have waited are sent on, also while the server is still working.
+                let next = if chunk.is_empty() {
+                    Some(items.try_next().await)
+                } else {
+                    let wait = $crate::common::FLUSH.saturating_sub(flushed.elapsed());
+                    tokio::time::timeout(wait, items.try_next()).await.ok()
+                };
+                let Some(next) = next else {
+                    flushed = std::time::Instant::now();
+                    if $out.send(Batch::Rows(std::mem::take(&mut chunk))).await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                match next.map_err($crate::common::map_err)? {
                     Some(Either::Left(done)) => affected += done.rows_affected(),
                     Some(Either::Right(row)) => {
                         if !columns_sent {
@@ -237,7 +255,8 @@ macro_rules! session_query {
                             }
                         }
                         chunk.push($decode(&row)?);
-                        if chunk.len() >= size {
+                        if chunk.len() >= size || flushed.elapsed() >= $crate::common::FLUSH {
+                            flushed = std::time::Instant::now();
                             let full = std::mem::replace(&mut chunk, Vec::with_capacity(size.min(1000)));
                             if $out.send(Batch::Rows(full)).await.is_err() {
                                 return Ok(());

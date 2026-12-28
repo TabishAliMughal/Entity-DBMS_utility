@@ -177,6 +177,23 @@ fn default_sql(mariadb: bool, value: Option<String>, extra: &str, data_type: &st
     }
 }
 
+/// The statement with `params` bound in order.
+fn bound<'q>(sql: &str, params: &[Value]) -> sqlx::query::Query<'q, MySql, <MySql as sqlx::Database>::Arguments> {
+    let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
+    for value in params {
+        query = match value {
+            Value::Null => query.bind(None::<String>),
+            Value::Bool(v) => query.bind(*v),
+            Value::Int(v) => query.bind(*v),
+            Value::UInt(v) => query.bind(*v),
+            Value::Float(v) => query.bind(*v),
+            Value::Bytes(v) => query.bind(v.clone()),
+            Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
+        };
+    }
+    query
+}
+
 struct MySqlSession {
     conn: PoolConnection<MySql>,
     /// Server session id, for cancel.
@@ -186,6 +203,11 @@ struct MySqlSession {
 
 #[async_trait]
 impl Session for MySqlSession {
+    async fn execute_bound(&mut self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let done = bound(sql, params).execute(&mut *self.conn).await.map_err(map_err)?;
+        Ok(ExecResult { rows_affected: done.rows_affected() })
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
         Ok(ExecResult { rows_affected: run(&mut self.conn, sql).await? })
     }
@@ -430,18 +452,7 @@ impl Driver for MySqlDriver {
     }
 
     async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
-        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
-        for value in params {
-            query = match value {
-                Value::Null => query.bind(None::<String>),
-                Value::Bool(v) => query.bind(*v),
-                Value::Int(v) => query.bind(*v),
-                Value::UInt(v) => query.bind(*v),
-                Value::Float(v) => query.bind(*v),
-                Value::Bytes(v) => query.bind(v.clone()),
-                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
-            };
-        }
+        let query = bound(sql, params);
         let done = query.execute(&mut *self.conn().await?).await.map_err(map_err)?;
         Ok(ExecResult { rows_affected: done.rows_affected() })
     }

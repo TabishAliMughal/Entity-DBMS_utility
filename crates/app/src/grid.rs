@@ -134,7 +134,7 @@ fn tsv(value: &Value) -> String {
 }
 
 /// The one-line text of a cell.
-fn show(value: &Value) -> String {
+pub fn show(value: &Value) -> String {
     let Some(text) = plain(value) else { return "NULL".into() };
     let mut short: String = text.chars().take(CELL).map(|c| if c.is_control() { ' ' } else { c }).collect();
     if short.len() < text.len() {

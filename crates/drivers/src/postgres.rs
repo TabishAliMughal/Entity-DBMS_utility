@@ -483,6 +483,26 @@ async fn run(conn: &mut PoolConnection<Postgres>, sql: &str) -> Result<u64> {
     Ok(done.rows_affected())
 }
 
+/// The statement with `params` bound in order.
+fn bound<'q>(sql: &str, params: &[Value]) -> sqlx::query::Query<'q, Postgres, <Postgres as sqlx::Database>::Arguments> {
+    let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
+    for value in params {
+        query = match value {
+            Value::Null => query.bind(None::<String>),
+            Value::Bool(v) => query.bind(*v),
+            Value::Int(v) => query.bind(*v),
+            Value::UInt(v) => match i64::try_from(*v) {
+                Ok(v) => query.bind(v),
+                Err(_) => query.bind(v.to_string()),
+            },
+            Value::Float(v) => query.bind(*v),
+            Value::Bytes(v) => query.bind(v.clone()),
+            Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
+        };
+    }
+    query
+}
+
 struct PgSession {
     conn: PoolConnection<Postgres>,
     /// Server session id, for cancel.
@@ -492,6 +512,11 @@ struct PgSession {
 
 #[async_trait]
 impl Session for PgSession {
+    async fn execute_bound(&mut self, sql: &str, params: &[Value]) -> Result<ExecResult> {
+        let done = bound(sql, params).execute(&mut *self.conn).await.map_err(map_err)?;
+        Ok(ExecResult { rows_affected: done.rows_affected() })
+    }
+
     async fn execute(&mut self, sql: &str) -> Result<ExecResult> {
         Ok(ExecResult { rows_affected: run(&mut self.conn, sql).await? })
     }
@@ -548,21 +573,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn execute_bound(&self, sql: &str, params: &[Value]) -> Result<ExecResult> {
-        let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(false);
-        for value in params {
-            query = match value {
-                Value::Null => query.bind(None::<String>),
-                Value::Bool(v) => query.bind(*v),
-                Value::Int(v) => query.bind(*v),
-                Value::UInt(v) => match i64::try_from(*v) {
-                    Ok(v) => query.bind(v),
-                    Err(_) => query.bind(v.to_string()),
-                },
-                Value::Float(v) => query.bind(*v),
-                Value::Bytes(v) => query.bind(v.clone()),
-                Value::Decimal(v) | Value::Text(v) | Value::Json(v) | Value::Temporal(v) => query.bind(v.clone()),
-            };
-        }
+        let query = bound(sql, params);
         let done = query.execute(&mut *self.conn().await?).await.map_err(map_err)?;
         Ok(ExecResult { rows_affected: done.rows_affected() })
     }

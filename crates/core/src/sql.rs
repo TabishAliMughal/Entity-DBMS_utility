@@ -207,6 +207,65 @@ pub fn read_only_allows(statement: &str) -> bool {
     reads.contains(&first_word(statement).as_str()) && !lower.contains("set_config")
 }
 
+/// Why a statement should be confirmed before it runs: an `UPDATE` or `DELETE` that reaches every
+/// row, and on a production connection anything that drops or empties.
+pub fn risk(statement: &str, production: bool) -> Option<&'static str> {
+    let words = top_words(statement);
+    let first = first_word(statement);
+    let has = |word: &str| words.iter().any(|w| w == word);
+    let writes = match first.as_str() {
+        "UPDATE" | "DELETE" => true,
+        "WITH" => has("UPDATE") || has("DELETE"),
+        _ => false,
+    };
+    if writes && !has("WHERE") {
+        Some("It has no WHERE clause, so it changes every row of the table.")
+    } else if production && (first == "DROP" || first == "TRUNCATE" || (first == "ALTER" && has("DROP"))) {
+        Some("It removes something from a production database.")
+    } else {
+        None
+    }
+}
+
+/// The words of a statement outside quotes, comments and parentheses, upper case.
+fn top_words(statement: &str) -> Vec<String> {
+    let (mut words, mut word, mut depth) = (Vec::new(), String::new(), 0_i32);
+    let mut chars = statement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c.to_ascii_uppercase());
+            continue;
+        }
+        if !word.is_empty() {
+            if depth == 0 {
+                words.push(std::mem::take(&mut word));
+            }
+            word.clear();
+        }
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                chars.by_ref().find(|&x| x == end);
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                chars.by_ref().find(|&x| x == '\n');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                chars.by_ref().find(|&x| std::mem::replace(&mut last, x) == '*' && x == '/');
+            }
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth == 0 && !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +291,21 @@ mod tests {
             ["SET SESSION transaction_read_only = 0", "delete from t", "BEGIN", "select set_config('a','b',false)"]
         {
             assert!(!read_only_allows(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn statements_that_reach_everything_are_questioned() {
+        for bad in ["delete from t", "UPDATE t SET a = (SELECT 1 WHERE 1 = 1)", "update t set a = 'where' -- where"] {
+            assert!(risk(bad, false).is_some(), "{bad}");
+        }
+        for ok in
+            ["delete from t where id = 1", "select * from t for update", "drop table t", "insert into t values (1)"]
+        {
+            assert!(risk(ok, false).is_none(), "{ok}");
+        }
+        for bad in ["drop table t", "TRUNCATE t", "alter table t drop column a"] {
+            assert!(risk(bad, true).is_some(), "{bad}");
         }
     }
 

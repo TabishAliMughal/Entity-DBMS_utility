@@ -154,6 +154,10 @@ pub enum Batch {
 #[async_trait]
 pub trait Session: Send {
     async fn execute(&mut self, sql: &str) -> Result<ExecResult>;
+    /// `Driver::execute_bound` on this connection, so that it belongs to its transaction.
+    async fn execute_bound(&mut self, _sql: &str, _params: &[Value]) -> Result<ExecResult> {
+        Err(crate::DbError::Unsupported("bound statements in a session on this engine".into()))
+    }
     /// Runs one statement and sends its result to `out`; dropping the receiver stops the reading.
     /// `Driver::cancel` with the token of `opts` stops it on the server.
     async fn query(&mut self, sql: &str, opts: QueryOpts, out: tokio::sync::mpsc::Sender<Batch>) -> Result<()>;

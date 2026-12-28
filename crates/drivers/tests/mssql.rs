@@ -135,6 +135,7 @@ async fn server() {
     let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
     common::bound_edits(db).await;
+    common::grid_save(db).await;
     common::designer(db, Some("dbo")).await;
     let count = "dbo.department";
     // With Windows sign-in (no user named) the server is a real one: no logins are made on it.

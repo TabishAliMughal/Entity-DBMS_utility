@@ -110,6 +110,7 @@ async fn server() {
     let left_behind = db.execute("SELECT * FROM sqv_apply").await.is_ok();
     assert_eq!(left_behind, !db.capabilities().transactional_ddl);
     common::bound_edits(&db).await;
+    common::grid_save(&db).await;
     common::designer(&db, Some("public")).await;
     common::user_sign_in(&db, "public", "public.department", async |user, password| {
         let url = std::env::var("SQV_PG_URL").unwrap();
