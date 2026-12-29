@@ -2051,7 +2051,7 @@ impl Shell {
                     .flex_none()
                     .gap_2()
                     .items_center()
-                    .child(img(app_image()).size(px(18.)))
+                    .child(img(title_image()).size(px(18.)))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(crate::NAME)),
             )
             .child(
@@ -3256,7 +3256,13 @@ fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-/// The app's icon, for the title bar and About.
+/// The title bar is small enough to need the logo's bold cut; `app.ico` holds both.
+fn title_image() -> Arc<Image> {
+    static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    let load = || Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../resources/title.png").to_vec()));
+    ICON.get_or_init(load).clone()
+}
+
 fn app_image() -> Arc<Image> {
     static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
     let load = || Arc::new(Image::from_bytes(ImageFormat::Ico, include_bytes!("../resources/app.ico").to_vec()));
