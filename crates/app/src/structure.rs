@@ -1,6 +1,7 @@
 //! The shape of a schema: table cards with their columns and indexes, and a treemap by size.
 
 use dbms_core::Table;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -64,7 +65,7 @@ impl Structure {
         tables
     }
 
-    fn cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn cards(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let cards = self.tables().into_iter().take(300).enumerate().map(|(i, table)| {
             let name = table.name.clone();
@@ -107,9 +108,9 @@ impl Structure {
         div()
             .id("cards")
             .size_full()
-            .overflow_y_scroll()
             .p_3()
             .child(h_flex().flex_wrap().items_start().gap_3().children(cards.collect::<Vec<_>>()))
+            .overflow_y_scrollbar()
     }
 
     fn map(&self, cx: &mut Context<Self>) -> Div {

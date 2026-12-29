@@ -18,6 +18,7 @@ use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -33,29 +34,41 @@ use crate::badge::badge;
 use crate::change::{Change, ChangeDialog, ChangeEvent};
 use crate::charts::Charts;
 use crate::connection::{COLORS, ConnectionForm, FormEvent, secrets_of};
-use crate::data::{self, History, Recent, RecentTable, SavedTab, Session, Settings, Snippets, remember};
+use crate::data::{self, History, Recent, RecentTable, Run, SavedTab, Session, Settings, Snippets, remember};
 use crate::data_tab::{DataTab, SaveData};
 use crate::designer::Designer;
 use crate::diagram_view::DiagramView;
+use crate::export_wizard::ExportWizard;
 use crate::finder::{Compare, Search, Side};
 use crate::grid::CopyCell;
+use crate::import_wizard::ImportWizard;
 use crate::menus::{self, Menus};
 use crate::object_editor::{Kind, ObjectEditor};
 use crate::objects::{self, Node};
 use crate::query::{
-    FormatSql, LIMITS, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, Targets,
+    FormatSql, LIMITS, OpenScript, QueryEvent, QueryTab, Ran, RunScript, RunStatement, SaveScript, Stop, Targets,
     ToggleComment, format_of, home, limit_name,
 };
 use crate::structure::Structure;
 use crate::system::{self, System};
 use crate::tool::{Ctx, ToolEvent};
 use crate::tx::{self, Slot};
-use crate::wizard::Wizard;
 use crate::{icon, rt, theme, workbench};
 
 actions!(
     shell,
-    [Palette, NewQuery, CloseTab, NextTab, ToggleSplit, ToggleSidebar, ToggleInspector, OpenSettings, ClosePalette]
+    [
+        Palette,
+        NewQuery,
+        CloseTab,
+        NextTab,
+        ToggleSplit,
+        ToggleSidebar,
+        ToggleInspector,
+        ToggleHistory,
+        OpenSettings,
+        ClosePalette
+    ]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -68,6 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Shell")),
         KeyBinding::new("ctrl-\\", ToggleSplit, Some("Shell")),
         KeyBinding::new("ctrl-i", ToggleInspector, Some("Shell")),
+        KeyBinding::new("ctrl-h", ToggleHistory, Some("Shell")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("Shell")),
         KeyBinding::new("escape", ClosePalette, Some("Palette")),
         KeyBinding::new("f5", RunScript, Some("Query")),
@@ -216,6 +230,7 @@ enum Tool {
     Charts,
     Admin,
     Import,
+    Export,
     Search,
     Compare,
 }
@@ -235,6 +250,8 @@ enum Closing {
     Right,
     All,
 }
+
+const HISTORY_PAGE: usize = 100;
 
 /// Every entry the object and row menus can show, for the Settings page.
 const MENU_ENTRIES: [&str; 36] = [
@@ -320,6 +337,11 @@ pub struct Shell {
     palette: Option<OpenPalette>,
     change: Option<(Entity<ChangeDialog>, Subscription)>,
     history: History,
+    history_filter: Entity<InputState>,
+    /// Entries the panel draws; more on demand, so that a long history stays quick.
+    history_shown: usize,
+    /// The day of the last purge.
+    purged: u64,
     snippets: Snippets,
     recent: Recent,
     /// Whether the window has the Mica material now.
@@ -383,8 +405,18 @@ impl Shell {
                 }
             }),
         ];
+        let history_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
+        let filtering = cx.subscribe(&history_filter, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.history_shown = HISTORY_PAGE;
+                cx.notify();
+            }
+        });
         let mut shell = Self {
             history: data::load("history.toml"),
+            history_filter,
+            history_shown: HISTORY_PAGE,
+            purged: 0,
             snippets: data::load("snippets.toml"),
             recent: data::load("recent.toml"),
             frame: None,
@@ -450,6 +482,8 @@ impl Shell {
             }
         });
         shell._events.push(expanded);
+        shell._events.push(filtering);
+        shell.purge_history(cx);
         shell.restore(window, cx);
         shell.rebuild_tree(cx);
         let this = cx.entity();
@@ -463,7 +497,15 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
-                if this.update(cx, |this, cx| this.save_session(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.save_session(cx);
+                        if this.purged != data::now() / 86_400 {
+                            this.purge_history(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -515,6 +557,171 @@ impl Shell {
             data::save("session.toml", &session);
             self.saved = session;
         }
+    }
+
+    fn purge_history(&mut self, cx: &mut Context<Self>) {
+        let now = data::now();
+        self.purged = now / 86_400;
+        if self.history.purge(self.settings.history_days, now) {
+            data::save("history.toml", &self.history);
+            cx.notify();
+        }
+    }
+
+    fn record(&mut self, query: Entity<QueryTab>, statements: &[Ran], cx: &mut Context<Self>) {
+        let tab = query.read(cx);
+        let connection = tab.connection_id.clone().unwrap_or_default();
+        let database = tab.database();
+        let name = self.profile(&connection).map(|p| p.name.clone()).unwrap_or_default();
+        let at = data::now();
+        for ran in statements {
+            self.history.add(Run {
+                sql: ran.sql.clone(),
+                at,
+                connection: connection.clone(),
+                name: name.clone(),
+                database: database.clone(),
+                ok: ran.ok,
+                ms: ran.ms,
+                rows: ran.rows,
+            });
+        }
+        data::save("history.toml", &self.history);
+        cx.notify();
+    }
+
+    /// Asks, then removes the entry, or with `None` every entry.
+    fn delete_history(&mut self, entry: Option<Run>, window: &mut Window, cx: &mut Context<Self>) {
+        let (question, detail) = match &entry {
+            Some(run) => ("Delete this history entry?", run.sql.chars().take(200).collect::<String>()),
+            None => ("Clear the whole query history?", format!("{} entries are removed.", self.history.entries.len())),
+        };
+        let answer = window.prompt(PromptLevel::Warning, question, Some(&detail), &["Delete", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                match &entry {
+                    Some(run) => {
+                        if let Some(at) = this.history.entries.iter().position(|e| e == run) {
+                            this.history.entries.remove(at);
+                        }
+                    }
+                    None => this.history.entries.clear(),
+                }
+                data::save("history.toml", &this.history);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The right-hand list of what ran. A click puts the statement in a new editor tab; nothing runs.
+    fn history_panel(&self, cx: &mut Context<Self>) -> Div {
+        let body = v_flex().size_full().border_l_1().border_color(cx.theme().border);
+        if !self.settings.history_panel {
+            return body;
+        }
+        let muted = cx.theme().muted_foreground;
+        let (hover, border, danger) = (cx.theme().list_hover, cx.theme().border, cx.theme().danger);
+        let mono = cx.theme().mono_font_family.clone();
+        let offset = system::utc_offset();
+        let wanted = self.history_filter.read(cx).value().trim().to_lowercase();
+        let mut found = self.history.entries.iter().filter(|r| {
+            wanted.is_empty() || [&r.sql, &r.name, &r.database].iter().any(|text| text.to_lowercase().contains(&wanted))
+        });
+        let shown: Vec<&Run> = found.by_ref().take(self.history_shown).collect();
+        let more = found.next().is_some();
+        let empty = shown.is_empty();
+        let rows = shown.into_iter().enumerate().map(|(i, run)| {
+            let mut place = run.name.clone();
+            if !run.database.is_empty() {
+                place = format!("{place} / {}", run.database);
+            }
+            let mut outcome = if run.ok { "OK".to_owned() } else { "Failed".to_owned() };
+            // Entries of older versions have only their text.
+            if !run.name.is_empty() {
+                outcome.push_str(&format!("  ·  {} ms", run.ms));
+            }
+            if let Some(rows) = run.rows {
+                outcome.push_str(&format!("  ·  {rows} rows"));
+            }
+            let line: String = run.sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+            let open = run.clone();
+            let delete = run.clone();
+            v_flex()
+                .id(("history", i))
+                .px_2()
+                .py_1()
+                .gap_1()
+                .border_b_1()
+                .border_color(border)
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(div().flex_1().min_w_0().truncate().child(data::stamp(run.at, offset)))
+                        .child(
+                            Button::new(("delete-history", i))
+                                .icon(icon("x"))
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Delete this entry")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_history(Some(delete.clone()), window, cx);
+                                })),
+                        ),
+                )
+                .child(div().font_family(mono.clone()).text_xs().line_clamp(3).child(line))
+                .children((!place.is_empty()).then(|| div().text_xs().text_color(muted).truncate().child(place)))
+                .child(div().text_xs().text_color(if run.ok { muted } else { danger }).child(outcome))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let connection = Some(open.connection.clone()).filter(|id| this.profile(id).is_some());
+                    this.new_query(connection, open.sql.clone(), window, cx);
+                }))
+        });
+        let list = v_flex()
+            .children(rows)
+            .children(empty.then(|| {
+                let text = if wanted.is_empty() { "Nothing has run yet." } else { "No entry matches." };
+                div().p_3().text_sm().text_color(muted).child(text)
+            }))
+            .children(more.then(|| {
+                Button::new("more-history").label("Show more").outline().small().m_2().on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.history_shown += HISTORY_PAGE;
+                        cx.notify();
+                    },
+                ))
+            }));
+        body.child(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .items_center()
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("History"))
+                .child(
+                    Button::new("clear-history")
+                        .label("Clear")
+                        .outline()
+                        .xsmall()
+                        .disabled(self.history.entries.is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| this.delete_history(None, window, cx))),
+                ),
+        )
+        .child(div().flex_none().px_2().pb_1().child(Input::new(&self.history_filter).small().cleanable(true)))
+        .children(
+            (!self.settings.history)
+                .then(|| div().flex_none().px_2().text_xs().text_color(muted).child("Recording is off in Settings.")),
+        )
+        .child(div().flex_1().min_h_0().child(div().size_full().child(list).overflow_y_scrollbar()))
     }
 
     fn profile(&self, id: &str) -> Option<&ConnectionProfile> {
@@ -581,8 +788,7 @@ impl Shell {
                 }
                 QueryEvent::Ran(statements) => {
                     if this.settings.history {
-                        statements.iter().for_each(|s| this.history.add(s));
-                        data::save("history.toml", &this.history);
+                        this.record(query.clone(), statements, cx);
                     }
                     this.save_session(cx);
                 }
@@ -1084,7 +1290,8 @@ impl Shell {
             ("Structure", Tool::Structure),
             ("Statistics", Tool::Charts),
             (admin, Tool::Admin),
-            ("Import and backup", Tool::Import),
+            ("Import data…", Tool::Import),
+            ("Export data…", Tool::Export),
             ("Search data", Tool::Search),
             ("Compare schema", Tool::Compare),
         ];
@@ -1194,8 +1401,16 @@ impl Shell {
                 self.add_tool("Administration".into(), "user", id, view, window, cx);
             }
             Tool::Import => {
-                let view = cx.new(|cx| Wizard::new(ctx, schema, &name, window, cx));
-                self.add_tool("Import and backup".into(), "hard-drive", id, view, window, cx);
+                let schema = if schema.is_empty() { self.default_schema(&id).unwrap_or_default() } else { schema };
+                let (databases, database) = self.databases_of(&id, &schema);
+                let schemas = self.schema_names(&id);
+                let view = cx.new(|cx| ImportWizard::new(ctx, schemas, schema, databases, database, &name, window, cx));
+                self.add_tool("Data import".into(), "hard-drive", id, view, window, cx);
+            }
+            Tool::Export => {
+                let schemas = self.schema_names(&id);
+                let view = cx.new(|cx| ExportWizard::new(ctx, schemas, schema, name, window, cx));
+                self.add_tool("Data export".into(), "hard-drive", id, view, window, cx);
             }
             Tool::Search => {
                 let view = cx.new(|cx| Search::new(ctx, schema.clone(), window, cx));
@@ -1218,6 +1433,56 @@ impl Shell {
                 let view = cx.new(|cx| ObjectEditor::new(ctx, kind, &schema, existing, window, cx));
                 self.add_tool(title, "file-code", id, view, window, cx);
             }
+        }
+    }
+
+    /// Every schema of the connection, read or not.
+    fn schema_names(&self, id: &str) -> Vec<String> {
+        let Some(live) = self.live.get(id) else { return Vec::new() };
+        let mut names: Vec<String> = live.catalog.schemas.iter().map(|s| s.name.clone()).collect();
+        names.extend(live.unloaded.iter().cloned());
+        names.retain(|n| !n.is_empty());
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The databases a wizard can switch between, and the one it starts in.
+    fn databases_of(&self, id: &str, schema: &str) -> (Vec<(String, String)>, String) {
+        let targets = self.targets(Some(id));
+        let mysql = self.profile(id).is_some_and(|p| p.engine.dialect() == Dialect::MySql);
+        // In MySQL the schema is the database.
+        let database = if mysql { schema.to_owned() } else { targets.database };
+        (targets.databases, database)
+    }
+
+    /// Opens a wizard on the connection in use, or else the first open one.
+    fn open_wizard(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        let open = |id: &String| self.tool_ctx(id).is_some();
+        let id = self.current_connection(cx).filter(open);
+        let id = id.or_else(|| self.store.connections.iter().map(|p| p.id.clone()).find(open));
+        match id {
+            Some(id) => self.open_tool(tool, id, String::new(), String::new(), window, cx),
+            None => {
+                self.message = "Connect to a database first: choose it in the sidebar.".into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Hands an import wizard the database it waits for, and moves its tab to that connection.
+    fn arrived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.tabs.len() {
+            let TabKind::Tool { view, .. } = &self.tabs[index].kind else { continue };
+            let Ok(wizard) = view.clone().downcast::<ImportWizard>() else { continue };
+            let Some(id) = wizard.read(cx).waiting.clone() else { continue };
+            let Some(ctx) = self.tool_ctx(&id) else { continue };
+            let schemas = self.schema_names(&id);
+            let (_, database) = self.databases_of(&id, "");
+            if let TabKind::Tool { connection, .. } = &mut self.tabs[index].kind {
+                *connection = id;
+            }
+            wizard.update(cx, |wizard, cx| wizard.set_database(ctx, schemas, database, window, cx));
         }
     }
 
@@ -1254,6 +1519,7 @@ impl Shell {
                 }
                 ToolEvent::SchemaChanged => this.load_catalog(connection, cx),
                 ToolEvent::Dirty(now) => *dirty = *now,
+                ToolEvent::Database(id) => this.connect(id.clone(), cx),
             }
             cx.notify();
         })];
@@ -1831,7 +2097,8 @@ impl Shell {
             commands.push((format!("Snippet: {}", snippet.name), Act::Snippet(snippet.sql.clone())));
             commands.push((format!("Delete snippet: {}", snippet.name), Act::DeleteSnippet(snippet.name.clone())));
         }
-        for sql in self.history.entries.iter().take(50) {
+        for run in self.history.recent(50) {
+            let sql = &run.sql;
             let line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect();
             let connection = self.current_connection(cx).unwrap_or_default();
             commands.push((format!("History: {line}"), Act::Script(connection, sql.clone())));
@@ -2127,6 +2394,17 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
                     )
                     .child(
+                        Button::new("history-panel")
+                            .icon(icon("clock"))
+                            .ghost()
+                            .small()
+                            .selected(self.settings.history_panel)
+                            .tooltip("Query history (Ctrl+H)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_settings(cx, |s| s.history_panel = !s.history_panel)
+                            })),
+                    )
+                    .child(
                         Button::new("inspector")
                             .icon(icon("panel-right"))
                             .ghost()
@@ -2238,6 +2516,7 @@ impl Shell {
                 });
                 ListItem::new(ix)
                     .py_0()
+                    .pr(px(16.))
                     .h(px(28.))
                     .pl(px(entry.depth() as f32 * 14. + 4.))
                     .child(
@@ -2331,7 +2610,9 @@ impl Shell {
                         entries.push(("Disconnect", Act::Disconnect(id.clone())));
                         if let (Some(found), Some(schema)) = (schema_tools.get(id), defaults.get(id)) {
                             entries.extend(found.iter().map(|(label, tool)| {
-                                (*label, Act::Tool(*tool, id.clone(), schema.clone(), String::new()))
+                                let whole = matches!(tool, Tool::Import | Tool::Export);
+                                let schema = if whole { String::new() } else { schema.clone() };
+                                (*label, Act::Tool(*tool, id.clone(), schema, String::new()))
                             }));
                         }
                     } else if busy.contains(id) {
@@ -2372,6 +2653,10 @@ impl Shell {
                 }
                 Some(Node::Schema { connection, name, loaded: false }) => {
                     entries.push(("Load", Act::LoadSchema(connection.clone(), name.clone())));
+                    // The wizards read what they need themselves.
+                    for (label, tool) in [("Import data…", Tool::Import), ("Export data…", Tool::Export)] {
+                        entries.push((label, Act::Tool(tool, connection.clone(), name.clone(), String::new())));
+                    }
                 }
                 Some(Node::Schema { connection, name, loaded: true }) => {
                     if let Some(found) = schema_tools.get(connection) {
@@ -2389,7 +2674,13 @@ impl Shell {
                 Some(Node::Object { connection, object }) => {
                     entries.push(("Copy name", Act::Copy(object.name.clone())));
                     if is_relation(object.kind) {
-                        entries.push(("Export data…", Act::Export(connection.clone(), object.clone())));
+                        let export = if object.kind == ObjectKind::Table {
+                            let schema = object.schema.clone().unwrap_or_default();
+                            Act::Tool(Tool::Export, connection.clone(), schema, object.name.clone())
+                        } else {
+                            Act::Export(connection.clone(), object.clone())
+                        };
+                        entries.push(("Export data…", export));
                         entries.push(("Script as DROP", Act::ScriptDrop(connection.clone(), object.clone())));
                     }
                 }
@@ -2532,7 +2823,8 @@ impl Shell {
                     ),
             )
             .child(Input::new(&self.filter).small().cleanable(true))
-            .child(div().flex_1().min_h_0().child(objects))
+            // The tree reaches the panel's edge, so that its scrollbar sits there.
+            .child(div().flex_1().min_h_0().mr(px(-8.)).child(objects))
             .child(
                 item("settings", "Settings", "settings", false, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
@@ -2663,8 +2955,8 @@ impl Shell {
             )
         });
         let tables: Vec<_> = tables.collect();
-        let queries = self.history.entries.iter().take(8).enumerate().map(|(i, sql)| {
-            let sql = sql.clone();
+        let queries = self.history.recent(8).into_iter().enumerate().map(|(i, run)| {
+            let sql = run.sql.clone();
             let line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
             row(("recent", i).into(), cx)
                 .font_family(cx.theme().mono_font_family.clone())
@@ -2676,7 +2968,6 @@ impl Shell {
         div()
             .id("home")
             .size_full()
-            .overflow_y_scroll()
             .p_6()
             .child(
                 v_flex()
@@ -2692,6 +2983,7 @@ impl Shell {
                         home.child(section("Recent queries")).child(v_flex().children(queries.collect::<Vec<_>>()))
                     }),
             )
+            .overflow_y_scrollbar()
             .into_any_element()
     }
 
@@ -2751,6 +3043,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
                     ),
             )
+            .overflow_y_scrollbar()
             .into_any_element()
     }
 
@@ -2798,6 +3091,9 @@ impl Shell {
                 .item(item("Open script…    Ctrl+O", |t, w, cx| t.script(true, w, cx)))
                 .item(item("Save script    Ctrl+S", |t, w, cx| t.script(false, w, cx)).disabled(!query))
                 .separator()
+                .item(item("Import data…", |t, w, cx| t.open_wizard(Tool::Import, w, cx)))
+                .item(item("Export data…", |t, w, cx| t.open_wizard(Tool::Export, w, cx)))
+                .separator()
                 .item(item("Settings    Ctrl+,", |t, _, cx| t.open_settings(cx)))
                 .item(item("Command palette    Ctrl+K", |t, w, cx| t.open_palette(w, cx)))
                 .item(item("About", |t, w, cx| t.open_about(w, cx)))
@@ -2843,6 +3139,7 @@ impl Shell {
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = |title: &'static str, description: &'static str, control: AnyElement, cx: &App| {
             h_flex()
+                .flex_wrap()
                 .gap_3()
                 .p_4()
                 .rounded(px(8.))
@@ -2851,11 +3148,14 @@ impl Shell {
                 .bg(cx.theme().muted)
                 .child(
                     v_flex()
-                        .flex_1()
+                        // Narrower than this, the control goes below the text; narrower still, the text shrinks.
+                        .flex_grow(1.)
+                        .flex_basis(px(240.))
+                        .min_w_0()
                         .child(title)
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(description)),
                 )
-                .child(control)
+                .child(div().flex().max_w_full().min_w_0().child(control))
         };
         let toggle = |id: &'static str, on: bool, change: fn(&mut Settings), cx: &mut Context<Self>| {
             Switch::new(id)
@@ -2904,6 +3204,7 @@ impl Shell {
             .map(|(i, &color)| swatch(i + 1, Some(color), chosen == Some(color), cx))
             .collect();
         let accent = h_flex()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .child(
@@ -2921,6 +3222,7 @@ impl Shell {
             .child(div().w(px(110.)).child(Input::new(&self.accent).small()))
             .into_any_element();
         let limits = h_flex()
+            .flex_wrap()
             .gap_1()
             .children(LIMITS.map(|limit| {
                 Button::new(("limit", limit))
@@ -2931,13 +3233,26 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.row_limit = limit)))
             }))
             .into_any_element();
+        let days = h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(data::HISTORY_DAYS.map(|days| {
+                let label = if days == 0 { "For ever".to_owned() } else { format!("{days} days") };
+                Button::new(("days", days as usize))
+                    .label(label)
+                    .outline()
+                    .small()
+                    .selected(self.settings.history_days == days)
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_settings(cx, |s| s.history_days = days)))
+            }))
+            .into_any_element();
         div()
             .id("settings")
             .size_full()
-            .overflow_y_scroll()
             .p_6()
             .child(
                 v_flex()
+                    .w_full()
                     .gap_3()
                     .max_w(px(720.))
                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings"))
@@ -2953,10 +3268,16 @@ impl Shell {
                     .child(row(
                         "Oracle client folder",
                         "Instant Client; empty uses the app folder, then PATH. Restart after a successful load.",
-                        div().w(px(260.)).child(Input::new(&self.oracle_client).small()).into_any_element(),
+                        div().w(px(260.)).max_w_full().child(Input::new(&self.oracle_client).small()).into_any_element(),
                         cx,
                     ))
                     .child(row("Query history", "Keeps the text of statements that ran.", history, cx))
+                    .child(row(
+                        "Keep history for",
+                        "Older statements are removed when the app starts and once a day.",
+                        days,
+                        cx,
+                    ))
                     .child(row(
                         "Service control",
                         "Start and stop this computer's database services from Administration.",
@@ -2977,6 +3298,7 @@ impl Shell {
                             .child(format!("Data folder: {}", data::dir().display())),
                     ),
             )
+            .overflow_y_scrollbar()
             .into_any_element()
     }
 
@@ -3010,6 +3332,7 @@ impl Shell {
             .into_iter()
             .map(|(label, used, pinned, hidden)| {
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(div().w(px(180.)).text_sm().child(label))
@@ -3124,7 +3447,8 @@ impl Shell {
         } else if !has_cell {
             body = body.child(div().text_color(muted).child("Select an object or a cell to see its details."));
         }
-        div().id("inspector").size_full().overflow_y_scroll().border_l_1().border_color(cx.theme().border).child(body)
+        let body = div().id("inspector").size_full().child(body).overflow_y_scrollbar();
+        div().size_full().border_l_1().border_color(cx.theme().border).child(body)
     }
 
     fn content(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3319,6 +3643,7 @@ impl Render for Shell {
                 system::set_dark_frame(handle.hwnd.get() as _, dark);
             }
         }
+        self.arrived(window, cx);
         if self.message != self.logged {
             self.logged.clone_from(&self.message);
             if !self.message.is_empty() {
@@ -3348,10 +3673,14 @@ impl Render for Shell {
                         this.settings.sidebar_width = f32::from(*width);
                     }
                     if this.settings.inspector
-                        && sizes.len() > 1
-                        && let Some(width) = sizes.last().filter(|w| **w >= px(200.))
+                        && let Some(width) = sizes.get(2).filter(|w| **w >= px(200.))
                     {
                         this.settings.inspector_width = f32::from(*width);
+                    }
+                    if this.settings.history_panel
+                        && let Some(width) = sizes.get(3).filter(|w| **w >= px(220.))
+                    {
+                        this.settings.history_width = f32::from(*width);
                     }
                     data::save("settings.toml", &this.settings);
                 });
@@ -3370,6 +3699,13 @@ impl Render for Shell {
                     .size_range(px(200.)..px(640.))
                     .visible(self.settings.inspector)
                     .child(self.inspector(cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(self.settings.history_width))
+                    .size_range(px(220.)..px(640.))
+                    .visible(self.settings.history_panel)
+                    .child(self.history_panel(cx)),
             );
         v_flex()
             .size_full()
@@ -3394,6 +3730,9 @@ impl Render for Shell {
                     this.change_settings(cx, |s| s.inspector = !s.inspector)
                 }),
             )
+            .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| {
+                this.change_settings(cx, |s| s.history_panel = !s.history_panel)
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .child(self.nav_bar(cx))
             .child(div().flex_1().min_h_0().child(body))

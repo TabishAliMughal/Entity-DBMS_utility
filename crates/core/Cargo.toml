@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 async-trait = "0.1"
 csv = "1"
+encoding_rs = "0.8"
 futures-core = "0.3"
 miniz_oxide = "0.9"
 percent-encoding = "2"

@@ -138,3 +138,7 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 115. [ ] (root 211, after 55-62; docs/ideas/sqlviewer-feature-gap.md in the root repo) G49 App lock (S). Done when: optional Windows Hello or password at start.
 116. [ ] (root 216) About page; title-bar buttons and sidebar toggles clickable; app title shown; editable query results; database.schema.table in generated queries; connection and database lists per query tab; open/save in a File menu; release 26.12.29. **Done when:** each clicked through with a real mouse in the release build and published.
 117. [ ] (root 219) Rename to Entity DBMS: title, About, exe, crates, assets, CI, docs, data folder (old data copied once, saved passwords kept, installer upgrades the old install). Folder and GitHub repo are renamed separately. **Done when:** builds and tests pass, an upgrade keeps connections and passwords, published in 26.12.29.
+
+118. [ ] (root 224) Data import and export wizards for CSV and SQL. **Done when:** verified on PostgreSQL, MySQL, SQL Server and SQLite with a large file; published in 26.12.30.
+119. [ ] (root 225) Query history panel with retention; Settings overlap; visible scrollbars; sidebar tree scrollbar at the panel edge. **Done when:** verified in the window, including 125% and 150% scaling; published in 26.12.30.
+120. [ ] (root 226) Server status and users and privileges. **Done when:** works on PostgreSQL, MySQL and SQL Server scratch servers with scratch users.

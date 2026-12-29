@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dbms_core::diagram::svg_png;
 use dbms_core::transfer::{Format, TextOptions, export, plain};
 use dbms_core::{DataSet, DbError, QueryResult, StatKind, Value};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -265,12 +266,15 @@ impl Charts {
         .detach_and_log_err(cx);
     }
 
-    fn bar_chart(&self, cx: &App) -> Stateful<Div> {
+    fn bar_chart(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let bars = bars(&self.data, self.value);
         let most = bars.iter().map(|b| b.1).fold(1.0, f64::max);
-        div().id("bars").size_full().overflow_y_scroll().p_3().child(v_flex().gap_1().children(bars.into_iter().map(
-            |(name, value)| {
+        div()
+            .id("bars")
+            .size_full()
+            .p_3()
+            .child(v_flex().gap_1().children(bars.into_iter().map(|(name, value)| {
                 h_flex()
                     .gap_2()
                     .text_xs()
@@ -279,8 +283,8 @@ impl Charts {
                         div().h(px(14.)).rounded(px(3.)).bg(theme.primary).w(relative((value / most).max(0.0) as f32)),
                     ))
                     .child(div().w(px(110.)).flex_none().text_color(theme.muted_foreground).child(value.to_string()))
-            },
-        )))
+            })))
+            .overflow_y_scrollbar()
     }
 }
 

@@ -1,6 +1,7 @@
 //! The plan of a statement, as a tree of steps and as a table.
 
 use dbms_core::{Plan, ResultColumn, Value};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -79,34 +80,39 @@ pub fn tree(steps: &[Step], cx: &App) -> impl IntoElement {
         let cost = s.cost.map(|c| format!("cost {c:.2}"));
         [rows, cost].into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
     };
-    div().id("plan").size_full().overflow_y_scroll().p_3().child(v_flex().gap_1().children(steps.iter().map(|s| {
-        // One indent guide per level.
-        h_flex()
-            .items_stretch()
-            .children((0..s.depth).map(|_| div().ml_2().w_4().border_l_1().border_color(theme.border)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .border_1()
-                    .rounded_md()
-                    .border_color(if s.hot { theme.danger } else { theme.border })
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .text_sm()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(s.operation.clone()))
-                            .child(div().text_color(theme.muted_foreground).child(figures(s)))
-                            .children(s.hot.then(|| div().text_color(theme.danger).child("Costliest step"))),
-                    )
-                    .children(
-                        (!s.detail.is_empty())
-                            .then(|| div().text_xs().text_color(theme.muted_foreground).child(s.detail.clone())),
-                    ),
-            )
-    })))
+    div()
+        .id("plan")
+        .size_full()
+        .p_3()
+        .child(v_flex().gap_1().children(steps.iter().map(|s| {
+            // One indent guide per level.
+            h_flex()
+                .items_stretch()
+                .children((0..s.depth).map(|_| div().ml_2().w_4().border_l_1().border_color(theme.border)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .border_1()
+                        .rounded_md()
+                        .border_color(if s.hot { theme.danger } else { theme.border })
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .text_sm()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(s.operation.clone()))
+                                .child(div().text_color(theme.muted_foreground).child(figures(s)))
+                                .children(s.hot.then(|| div().text_color(theme.danger).child("Costliest step"))),
+                        )
+                        .children(
+                            (!s.detail.is_empty())
+                                .then(|| div().text_xs().text_color(theme.muted_foreground).child(s.detail.clone())),
+                        ),
+                )
+        })))
+        .overflow_y_scrollbar()
 }
 
 #[cfg(test)]

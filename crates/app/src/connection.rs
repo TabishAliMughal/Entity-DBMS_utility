@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -466,7 +467,7 @@ fn field(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
         .gap_3()
         .items_center()
         .child(div().w(px(120.)).flex_none().text_sm().text_color(cx.theme().muted_foreground).child(label))
-        .child(div().flex_1().child(control))
+        .child(div().flex_1().min_w_0().child(control))
 }
 
 fn card(cx: &App) -> Div {
@@ -707,31 +708,36 @@ impl Render for ConnectionForm {
             ))
         });
 
-        div().id("connection-form").size_full().overflow_y_scroll().p_6().child(
-            v_flex()
-                .gap_4()
-                .max_w(px(640.))
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(if self.saved {
-                    "Edit connection"
-                } else {
-                    "New connection"
-                }))
-                .child(general)
-                .children(
-                    untested_note(self.engine)
-                        .map(|note| div().text_sm().text_color(cx.theme().muted_foreground).child(note)),
-                )
-                .child(target)
-                .child(actions)
-                .children(message)
-                .children(trust)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Passwords are kept in the Windows Credential Manager, not in a file."),
-                ),
-        )
+        div()
+            .id("connection-form")
+            .size_full()
+            .p_6()
+            .child(
+                v_flex()
+                    .gap_4()
+                    .max_w(px(640.))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(if self.saved {
+                        "Edit connection"
+                    } else {
+                        "New connection"
+                    }))
+                    .child(general)
+                    .children(
+                        untested_note(self.engine)
+                            .map(|note| div().text_sm().text_color(cx.theme().muted_foreground).child(note)),
+                    )
+                    .child(target)
+                    .child(actions)
+                    .children(message)
+                    .children(trust)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Passwords are kept in the Windows Credential Manager, not in a file."),
+                    ),
+            )
+            .overflow_y_scrollbar()
     }
 }
 

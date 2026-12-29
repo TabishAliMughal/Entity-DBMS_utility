@@ -11,8 +11,10 @@ mod data;
 mod data_tab;
 mod designer;
 mod diagram_view;
+mod export_wizard;
 mod finder;
 mod grid;
+mod import_wizard;
 mod instance;
 mod menus;
 mod object_editor;
@@ -26,7 +28,6 @@ mod theme;
 mod tool;
 mod tx;
 mod watchdog;
-mod wizard;
 mod workbench;
 
 use std::sync::OnceLock;

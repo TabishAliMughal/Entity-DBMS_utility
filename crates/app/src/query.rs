@@ -33,7 +33,7 @@ actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenSc
 
 pub enum QueryEvent {
     /// Statements that ran without error.
-    Ran(Vec<String>),
+    Ran(Vec<Ran>),
     /// The script was opened from or saved to a file of this name.
     Named(String),
     /// The row limit was chosen in the toolbar; 0 is none.
@@ -63,8 +63,16 @@ enum Progress {
     Done(String),
 }
 
+/// How one statement went, for the history.
+pub struct Ran {
+    pub sql: String,
+    pub ok: bool,
+    pub ms: u64,
+    pub rows: Option<u64>,
+}
+
 struct Outcome {
-    ran: Vec<String>,
+    ran: Vec<Ran>,
     error: Option<String>,
 }
 
@@ -237,6 +245,11 @@ impl QueryTab {
     }
 
     /// Runs the script now, or when the connection that is being opened arrives.
+    /// The database the next statement runs in, where the engine has databases to name.
+    pub fn database(&self) -> String {
+        self.written.as_ref().map_or(&self.targets.database, |w| &w.1).clone()
+    }
+
     pub fn run_when_connected(&mut self, cx: &mut Context<Self>) {
         self.pending = self.connection.is_none();
         if !self.pending {
@@ -500,8 +513,11 @@ impl QueryTab {
                 let _ = progress.send(Progress::Statement(statement.clone()));
                 // A statement that asks for a number of rows itself gets them.
                 let limit = if sql::has_limit(&statement) { usize::MAX } else { limit };
-                match run_one(session.as_mut(), &statement, opts, limit, &progress).await {
-                    Ok(()) => {
+                let clock = Instant::now();
+                let done = run_one(session.as_mut(), &statement, opts, limit, &progress).await;
+                let ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match done {
+                    Ok(rows) => {
                         let upper = statement.to_ascii_uppercase();
                         match word.as_str() {
                             // In T-SQL `BEGIN` alone only opens a block.
@@ -515,7 +531,7 @@ impl QueryTab {
                             }
                             _ => {}
                         }
-                        outcome.ran.push(statement);
+                        outcome.ran.push(Ran { sql: statement, ok: true, ms, rows: Some(rows) });
                     }
                     Err(e) => {
                         // Cancelling on SQL Server closes the connection, which rolls back.
@@ -524,6 +540,7 @@ impl QueryTab {
                         }
                         lost = matches!(e, DbError::Connect(_) | DbError::Tls(_));
                         outcome.error = Some(describe(e, line));
+                        outcome.ran.push(Ran { sql: statement, ok: false, ms, rows: None });
                         break;
                     }
                 }
@@ -619,7 +636,7 @@ impl QueryTab {
         }
         let changes_schema = |s: &String| ["CREATE", "DROP", "ALTER", "RENAME"].contains(&sql::first_word(s).as_str());
         self.look_for_tables(cx);
-        if outcome.ran.iter().any(changes_schema)
+        if outcome.ran.iter().any(|r| r.ok && changes_schema(&r.sql))
             && let Some(id) = &self.connection_id
         {
             cx.emit(QueryEvent::SchemaChanged(id.clone()));
@@ -1343,7 +1360,7 @@ async fn run_one(
     opts: QueryOpts,
     limit: usize,
     progress: &UnboundedSender<Progress>,
-) -> Result<(), DbError> {
+) -> Result<u64, DbError> {
     let (out, mut incoming) = tokio::sync::mpsc::channel(2);
     let collect = async move {
         let (mut kept, mut affected, mut more) = (0, None, false);
@@ -1376,7 +1393,7 @@ async fn run_one(
         None => format!("{kept} rows"),
     };
     let _ = progress.send(Progress::Done(message));
-    Ok(())
+    Ok(affected.unwrap_or(kept as u64))
 }
 
 /// The server's message, with the line of the editor where it is known.

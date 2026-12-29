@@ -2,6 +2,7 @@
 //! connection they work on, running statements off the UI thread and a few view pieces.
 
 use std::future::{Future, poll_fn};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dbms_core::transfer::plain;
@@ -9,6 +10,8 @@ use dbms_core::{Catalog, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, R
 use dbms_drivers::Connection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::*;
@@ -64,6 +67,35 @@ pub enum ToolEvent {
     SchemaChanged,
     /// Whether there are edits that closing the tab would lose.
     Dirty(bool),
+    /// Connect to this database of the server; the tool is told when it is there.
+    Database(String),
+}
+
+/// A button that offers `choices`; `pick` gets the number of the one taken.
+pub fn picker<V: 'static>(
+    cx: &Context<V>,
+    id: impl Into<ElementId>,
+    label: &str,
+    choices: Vec<String>,
+    pick: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let view = cx.entity();
+    let pick = Rc::new(pick);
+    button(id, label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, _| {
+            for (i, choice) in choices.iter().enumerate() {
+                let (view, pick) = (view.clone(), pick.clone());
+                menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(move |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        pick(view, i, window, cx);
+                        cx.notify();
+                    });
+                }));
+            }
+            menu.max_h(px(320.)).scrollable(true)
+        })
+        .into_any_element()
 }
 
 /// A statement's whole result.
@@ -125,15 +157,15 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 }
 
 /// SQL as it will run.
-pub fn preview(sql: &str, cx: &App) -> Stateful<Div> {
+pub fn preview(sql: &str, cx: &App) -> impl IntoElement + use<> {
     div()
         .id("sql-preview")
         .size_full()
-        .overflow_y_scroll()
         .p_3()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(px(12.5))
         .children(sql.lines().map(|line| div().min_h(px(16.)).child(line.to_owned())))
+        .overflow_y_scrollbar()
 }
 
 pub fn script(statements: &[String]) -> String {

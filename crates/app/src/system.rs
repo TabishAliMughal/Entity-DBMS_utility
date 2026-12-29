@@ -169,6 +169,19 @@ pub fn set_dark_frame(window: HWND, dark: bool) {
     }
 }
 
+/// Seconds east of UTC now, for showing times.
+pub fn utc_offset() -> i64 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: the structure is plain data that the call fills in; a zeroed one is valid.
+    let (kind, zone) = unsafe {
+        let mut zone: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        (GetTimeZoneInformation(&mut zone), zone)
+    };
+    // 2 is daylight saving time.
+    let extra = if kind == 2 { zone.DaylightBias } else { zone.StandardBias };
+    -i64::from(zone.Bias + extra) * 60
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Contrast, System, rgb_of};

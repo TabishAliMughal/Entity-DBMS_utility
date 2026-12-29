@@ -150,6 +150,19 @@ pub fn insert(d: Dialect, table: &str, columns: &[Column], cells: &[(&str, &Cell
     bind.finish(format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), values.join(", ")))
 }
 
+/// One `INSERT` of many rows; `head` is everything before the row list.
+pub fn insert_rows(d: Dialect, head: &str, columns: &[Column], rows: &[Vec<Value>]) -> Statement {
+    let mut bind = Binder { d, columns, params: Vec::new() };
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let values: Vec<String> = columns.iter().zip(row).map(|(c, v)| bind.value(&c.name, v)).collect();
+            format!("({})", values.join(", "))
+        })
+        .collect();
+    bind.finish(format!("{head} VALUES {}", rows.join(", ")))
+}
+
 pub fn delete(d: Dialect, table: &str, columns: &[Column], key: &[(&str, &Value)]) -> Statement {
     let mut bind = Binder { d, columns, params: Vec::new() };
     let condition = bind.condition(key);

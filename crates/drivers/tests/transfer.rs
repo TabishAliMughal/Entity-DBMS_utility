@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use common::{all, count, scratch, table};
-use dbms_core::transfer::{Format, ImportPlan, InsertTarget, TextOptions, dump, export, import, preview, restore};
+use dbms_core::bulk::{self, DumpOptions, ImportPlan, ImportReport, ScriptReport};
+use dbms_core::transfer::{Format, InsertTarget, TextOptions, export, preview};
 use dbms_core::*;
 use dbms_drivers::{MySqlDriver, PostgresDriver, SqliteDriver};
 
@@ -24,7 +25,26 @@ fn plan(skip_errors: bool) -> ImportPlan {
         table: "v".into(),
         columns: columns.iter().enumerate().map(|(i, (n, t))| (i, (*n).into(), (*t).into())).collect(),
         skip_errors,
+        ..ImportPlan::default()
     }
+}
+
+async fn import(
+    db: &dyn Driver,
+    format: Format,
+    file: &Path,
+    options: &TextOptions,
+    plan: &ImportPlan,
+) -> Result<ImportReport> {
+    bulk::import(db, format, file, options, plan, &CancelToken::new(), |_, _| {}).await
+}
+
+async fn dump(db: &dyn Driver, file: &Path) {
+    bulk::dump(db, &Scope::default(), file, &DumpOptions::default(), &CancelToken::new(), |_, _| {}).await.unwrap();
+}
+
+async fn run(db: &dyn Driver, file: &Path, stop: bool) -> ScriptReport {
+    bulk::run_script(db, file, None, stop, &CancelToken::new(), |_, _| {}).await.unwrap()
 }
 
 async fn awkward() -> SqliteDriver {
@@ -47,7 +67,7 @@ async fn source(db: &SqliteDriver) -> QueryResult {
 async fn every_format_round_trips() {
     let db = awkward().await;
     let expected = all(&db, "SELECT * FROM v ORDER BY id").await;
-    let options = TextOptions { null: "\\N".into() };
+    let options = TextOptions { null: "\\N".into(), ..Default::default() };
     for format in [Format::Csv, Format::Tsv, Format::Json] {
         let file = scratch(&format!("{format:?}.txt"));
         let mut seen = Vec::new();
@@ -55,7 +75,7 @@ async fn every_format_round_trips() {
         assert_eq!(seen, [2, 3]);
         let copy = memory().await;
         copy.execute(SCHEMA).await.unwrap();
-        let report = import(&copy, format, &file, &options, &plan(false), |_| {}).await.unwrap();
+        let report = import(&copy, format, &file, &options, &plan(false)).await.unwrap();
         assert_eq!((report.inserted, report.failed), (3, 0), "{format:?} {:?}", report.errors);
         assert_eq!(all(&copy, "SELECT * FROM v ORDER BY id").await, expected, "{format:?}");
         let shown = preview(format, &file, &options, 2).unwrap();
@@ -67,7 +87,7 @@ async fn every_format_round_trips() {
     export(source(&db).await, Format::SqlInsert, &file, &options, Some(&target), |_| {}).await.unwrap();
     let copy = memory().await;
     copy.execute(SCHEMA).await.unwrap();
-    let report = restore(&copy, &std::fs::read_to_string(&file).unwrap(), true, |_, _| {}).await.unwrap();
+    let report = run(&copy, &file, true).await;
     assert_eq!((report.executed, report.errors.len()), (3, 0), "{:?}", report.errors);
     assert_eq!(all(&copy, "SELECT * FROM v ORDER BY id").await, expected);
 
@@ -89,17 +109,21 @@ async fn import_error_policy() {
     std::fs::write(&file, "id,name,price,data,note\n1,a,1,,\n1,again,2,,\n2,b,3,,\n").unwrap();
     let db = memory().await;
     db.execute(SCHEMA).await.unwrap();
-    let report = import(&db, Format::Csv, &file, &TextOptions::default(), &plan(false), |_| {}).await.unwrap();
+    let report = import(&db, Format::Csv, &file, &TextOptions::default(), &plan(false)).await.unwrap();
     assert_eq!((report.inserted, report.failed, report.errors[0].0), (1, 1, 2));
     db.execute("DELETE FROM v").await.unwrap();
-    let report = import(&db, Format::Csv, &file, &TextOptions::default(), &plan(true), |_| {}).await.unwrap();
+    let report = import(&db, Format::Csv, &file, &TextOptions::default(), &plan(true)).await.unwrap();
     assert_eq!((report.inserted, report.failed), (2, 1));
 
-    std::fs::write(&file, "[{\"id\": 1}, {\"id\": 2, \"surprise\": 3}]").unwrap();
-    let error = import(&db, Format::Json, &file, &TextOptions::default(), &plan(false), |_| {}).await.unwrap_err();
+    std::fs::write(
+        &file,
+        "[{\"id\": 1, \"name\": null, \"price\": null, \"data\": null, \"note\": null}, {\"id\": 2, \"surprise\": 3}]",
+    )
+    .unwrap();
+    let error = import(&db, Format::Json, &file, &TextOptions::default(), &plan(false)).await.unwrap_err();
     assert!(error.to_string().contains("surprise"), "{error}");
     std::fs::write(&file, "[{\"id\": 1}").unwrap();
-    assert!(import(&db, Format::Json, &file, &TextOptions::default(), &plan(true), |_| {}).await.is_err());
+    assert!(import(&db, Format::Json, &file, &TextOptions::default(), &plan(true)).await.is_err());
 }
 
 #[tokio::test]
@@ -107,10 +131,9 @@ async fn a_dump_restores_the_sample() {
     let db = memory().await;
     db.execute(include_str!("../../../tests/fixtures/sample.sqlite.sql")).await.unwrap();
     let file = scratch("dump.sql");
-    dump(&db, &Scope::default(), &file, true, |_, _| {}).await.unwrap();
+    dump(&db, &file).await;
     let copy = memory().await;
-    let script = std::fs::read_to_string(&file).unwrap();
-    let report = restore(&copy, &script, true, |_, _| {}).await.unwrap();
+    let report = run(&copy, &file, true).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(copy.catalog(&Scope::default()).await.unwrap(), db.catalog(&Scope::default()).await.unwrap());
     for name in ["department", "employee", "assignment", "assignment_note", "event_log"] {
@@ -119,7 +142,8 @@ async fn a_dump_restores_the_sample() {
     }
     assert_eq!(count(&copy, "PRAGMA foreign_keys").await, 1);
 
-    let report = restore(&copy, "BEGIN; DELETE FROM event_log; NONSENSE; SELECT 1", false, |_, _| {}).await.unwrap();
+    std::fs::write(&file, "BEGIN; DELETE FROM event_log; NONSENSE; SELECT 1").unwrap();
+    let report = run(&copy, &file, false).await;
     assert_eq!((report.executed, report.errors.len()), (3, 1));
     assert_eq!(count(&copy, "SELECT count(*) FROM event_log").await, 100_000, "the open transaction rolled back");
 }
@@ -154,9 +178,10 @@ async fn a_million_rows_survive_csv() {
             (2, "amount".into(), "REAL".into()),
         ],
         skip_errors: false,
+        ..ImportPlan::default()
     };
     let started = Instant::now();
-    let report = import(&db, Format::Csv, &file, &options, &plan, |_| {}).await.unwrap();
+    let report = import(&db, Format::Csv, &file, &options, &plan).await.unwrap();
     println!("import of 1M rows: {:?}", started.elapsed());
     assert_eq!(report.inserted, 1_000_000);
     assert_eq!(all(&db, checksum).await, expected);
@@ -166,9 +191,8 @@ async fn a_million_rows_survive_csv() {
 /// Dumps the sample schema of a server, restores it into a scratch database and compares the two.
 async fn server_dump(source: &dyn Driver, copy: &dyn Driver, scope: &Scope, copy_scope: &Scope) {
     let file = scratch(&format!("{:?}-dump.sql", source.kind()));
-    dump(source, scope, &file, true, |_, _| {}).await.unwrap();
-    let script = std::fs::read_to_string(&file).unwrap();
-    let report = restore(copy, &script, true, |_, _| {}).await.unwrap();
+    bulk::dump(source, scope, &file, &DumpOptions::default(), &CancelToken::new(), |_, _| {}).await.unwrap();
+    let report = run(copy, &file, true).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let (before, after) = (source.catalog(scope).await.unwrap(), copy.catalog(copy_scope).await.unwrap());
     for name in ["department", "employee", "assignment", "assignment_note", "event_log"] {

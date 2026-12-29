@@ -66,6 +66,8 @@ pub fn apply(dark: bool, accent: Option<u32>, glass: bool, system: &System, cx: 
         theme.font_family = "Segoe UI".into();
         theme.mono_font_family = "Cascadia Mono".into();
         theme.radius = px(6.);
+        // Scrollbars stay visible wherever there is more than fits.
+        theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
         let t = &mut theme.colors;
         // What the window itself is painted with; the main panel uses `list`, which stays solid.
         t.background = through(panel, 0.);

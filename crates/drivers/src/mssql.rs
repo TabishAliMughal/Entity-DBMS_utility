@@ -105,11 +105,25 @@ fn value(data: &ColumnData<'static>) -> Result<Value> {
         C::Binary(v) => v.as_ref().map_or(Value::Null, |v| Value::Bytes(v.to_vec())),
         C::Numeric(v) => v.map_or(Value::Null, |v| Value::Decimal(decimal(v.value(), v.scale()))),
         C::Xml(v) => v.as_ref().map_or(Value::Null, |v| Value::Text(v.to_string())),
-        C::DateTime(_) | C::SmallDateTime(_) | C::DateTime2(_) => temporal::<chrono::NaiveDateTime>(data)?,
+        // chrono prints nine fraction digits; the server refuses more than the type holds.
+        C::DateTime(_) | C::SmallDateTime(_) => fraction(temporal::<chrono::NaiveDateTime>(data)?, 3),
+        C::DateTime2(_) => fraction(temporal::<chrono::NaiveDateTime>(data)?, 7),
         C::Date(_) => temporal::<chrono::NaiveDate>(data)?,
-        C::Time(_) => temporal::<chrono::NaiveTime>(data)?,
-        C::DateTimeOffset(_) => temporal::<chrono::DateTime<chrono::FixedOffset>>(data)?,
+        C::Time(_) => fraction(temporal::<chrono::NaiveTime>(data)?, 7),
+        C::DateTimeOffset(_) => fraction(temporal::<chrono::DateTime<chrono::FixedOffset>>(data)?, 7),
     })
+}
+
+/// Cuts the fraction of a second to at most `digits`.
+fn fraction(value: Value, digits: usize) -> Value {
+    let Value::Text(mut text) = value else { return value };
+    if let Some(dot) = text.find('.') {
+        let found = text[dot + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        if found > digits {
+            text.replace_range(dot + 1 + digits..dot + 1 + found, "");
+        }
+    }
+    Value::Text(text)
 }
 
 fn decode(row: tiberius::Row) -> Result<Row> {
@@ -690,5 +704,13 @@ mod tests {
         assert_eq!(type_name("varchar", -1, 0, 0), "varchar(max)");
         assert_eq!(type_name("decimal", 9, 10, 2), "decimal(10,2)");
         assert_eq!(type_name("datetime2", 8, 27, 7), "datetime2");
+    }
+
+    #[test]
+    fn fractions_are_cut_to_what_the_type_holds() {
+        let cut = |s: &str, n| super::fraction(super::Value::Text(s.into()), n);
+        assert_eq!(cut("2024-01-01 00:00:00.003333333", 3), super::Value::Text("2024-01-01 00:00:00.003".into()));
+        assert_eq!(cut("10:00:00.123456700 +02:00", 7), super::Value::Text("10:00:00.1234567 +02:00".into()));
+        assert_eq!(cut("10:00:00", 3), super::Value::Text("10:00:00".into()));
     }
 }

@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const HISTORY: usize = 200;
+/// Against a runaway script; the days kept are what limit the history.
+const HISTORY: usize = 20_000;
+/// A longer statement is not kept: cut short, it could run as something else.
+const STATEMENT: usize = 100_000;
+/// Choices of how many days the history is kept; 0 is for ever.
+pub const HISTORY_DAYS: [u32; 5] = [7, 30, 90, 365, 0];
 
 pub fn dir() -> PathBuf {
     std::env::var_os("SQV_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
@@ -109,6 +114,9 @@ pub struct Settings {
     /// Opening a connection or database closes the others in the list.
     pub auto_collapse: bool,
     pub history: bool,
+    pub history_days: u32,
+    pub history_panel: bool,
+    pub history_width: f32,
     pub mica: bool,
     /// Offer starting and stopping the database services of this computer.
     pub services: bool,
@@ -129,6 +137,9 @@ impl Default for Settings {
             inspector_width: 280.,
             auto_collapse: false,
             history: true,
+            history_days: 30,
+            history_panel: false,
+            history_width: 300.,
             mica: true,
             services: false,
             oracle_client: String::new(),
@@ -152,24 +163,92 @@ pub struct SavedTab {
     pub sql: String,
 }
 
-/// Statements that were run, newest first. SQL text only.
+/// One statement that ran.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Run {
+    pub sql: String,
+    /// Unix time.
+    pub at: u64,
+    /// Connection id and, for showing, its name and database.
+    pub connection: String,
+    pub name: String,
+    pub database: String,
+    pub ok: bool,
+    pub ms: u64,
+    pub rows: Option<u64>,
+}
+
+/// Statements that were run, newest first. SQL text and how it ran, never results or messages.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct History {
-    pub entries: Vec<String>,
+    #[serde(deserialize_with = "runs")]
+    pub entries: Vec<Run>,
+}
+
+/// Older versions wrote the bare text.
+fn runs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Run>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Text(String),
+        Run(Run),
+    }
+    let found = Vec::<Either>::deserialize(from)?.into_iter().map(|e| match e {
+        Either::Text(sql) => Run { sql, ok: true, ..Run::default() },
+        Either::Run(run) => run,
+    });
+    Ok(found.collect())
+}
+
+/// Whether a statement looks as if it sets or carries a password or key.
+fn secret(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    ["password", "passwd", "pwd=", "identified", "secret", "sp_addlogin", "api_key", "access_key", "token="]
+        .iter()
+        .any(|word| lower.contains(word))
 }
 
 impl History {
-    pub fn add(&mut self, sql: &str) {
+    pub fn add(&mut self, run: Run) {
         // Statements that set a password are not written to disk.
-        let lower = sql.to_ascii_lowercase();
-        if lower.contains("password") || lower.contains("identified ") {
+        if run.sql.len() > STATEMENT || secret(&run.sql) {
             return;
         }
-        self.entries.retain(|e| e != sql);
-        self.entries.insert(0, sql.to_owned());
+        self.entries.insert(0, run);
         self.entries.truncate(HISTORY);
     }
+
+    /// Drops what is older than `days` (0 keeps all). Entries of older versions carry no time and
+    /// are dated `now`, so that their days start today. Says whether anything changed.
+    pub fn purge(&mut self, days: u32, now: u64) -> bool {
+        let mut changed = false;
+        for run in self.entries.iter_mut().filter(|r| r.at == 0) {
+            (run.at, changed) = (now, true);
+        }
+        let before = self.entries.len();
+        if days > 0 {
+            let oldest = now.saturating_sub(u64::from(days) * 86_400);
+            self.entries.retain(|r| r.at >= oldest);
+        }
+        changed || self.entries.len() != before
+    }
+
+    /// The newest different statements.
+    pub fn recent(&self, count: usize) -> Vec<&Run> {
+        let mut seen = std::collections::HashSet::new();
+        self.entries.iter().filter(|r| seen.insert(r.sql.as_str())).take(count).collect()
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
+}
+
+/// `YYYY-MM-DD hh:mm` of a Unix time, `offset` seconds east of UTC.
+pub fn stamp(at: u64, offset: i64) -> String {
+    utc(at.saturating_add_signed(offset))[..16].to_owned()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -294,10 +373,25 @@ mod tests {
         assert_eq!(load_from::<Session>(&file), Session::default());
 
         let mut history = History::default();
+        let run = |sql: &str, at| Run { sql: sql.into(), at, ok: true, ..Run::default() };
         for sql in ["SELECT 1", "CREATE USER a IDENTIFIED BY 'x'", "ALTER ROLE a PASSWORD 'x'", "SELECT 1"] {
-            history.add(sql);
+            history.add(run(sql, 1000));
         }
-        assert_eq!(history.entries, ["SELECT 1"]);
+        assert_eq!((history.entries.len(), history.recent(8).len()), (2, 1));
+
+        // The old file held bare text; its entries are dated when first read, not dropped.
+        let mut old: History = toml::from_str("entries = [\"SELECT 2\"]").unwrap();
+        let now = 100 * 86_400;
+        assert!(old.purge(30, now));
+        assert_eq!((old.entries[0].at, old.entries.len()), (now, 1));
+        old.add(run("SELECT 3", now - 31 * 86_400));
+        old.add(run("SELECT 4", now - 29 * 86_400));
+        assert!(old.purge(30, now));
+        assert_eq!(old.entries.iter().map(|r| r.sql.as_str()).collect::<Vec<_>>(), ["SELECT 4", "SELECT 2"]);
+        assert!(!old.purge(0, now + 1000 * 86_400));
+        let text = toml::to_string(&old).unwrap();
+        assert_eq!(toml::from_str::<History>(&text).unwrap().entries, old.entries);
+        assert_eq!(stamp(1_798_761_599, 3600), "2027-01-01 00:59");
 
         let mut recent = Vec::new();
         for n in (0..12).chain([5]) {

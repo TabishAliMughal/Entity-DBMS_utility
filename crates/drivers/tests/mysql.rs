@@ -130,7 +130,10 @@ async fn load_fixture() {
         "DROP DATABASE IF EXISTS sqv_sample; CREATE DATABASE sqv_sample; USE sqv_sample;\n{}",
         include_str!("../../../tests/fixtures/sample.mysql.sql")
     );
-    let report = dbms_core::transfer::restore(&db, &script, true, |_, _| {}).await.unwrap();
+    let file = std::env::temp_dir().join("dbms-load-fixture.sql");
+    std::fs::write(&file, script).unwrap();
+    let cancel = dbms_core::CancelToken::new();
+    let report = dbms_core::bulk::run_script(&db, &file, None, true, &cancel, |_, _| {}).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 

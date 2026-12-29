@@ -6,9 +6,15 @@ use crate::Dialect;
 /// PostgreSQL dollar quotes, `DELIMITER` (MySQL), `GO` (SQL Server), PL/SQL blocks ended by `/` (Oracle)
 /// and SQLite trigger bodies.
 pub fn split(d: Dialect, script: &str) -> Vec<String> {
+    scan(d, script, &mut ";".to_owned(), true).0
+}
+
+/// `split` for a script that arrives in pieces of whole lines: the statements that are complete and
+/// the number of bytes they take. `delimiter` starts as `;` and is kept between calls. With `last`
+/// the unterminated end is a statement too.
+pub fn scan(d: Dialect, script: &str, delimiter: &mut String, last: bool) -> (Vec<String>, usize) {
     use Dialect::*;
     let mut out = Vec::new();
-    let mut delimiter = ";".to_owned();
     let bytes = script.as_bytes();
     let (mut i, mut start) = (0, 0);
     // First words of the statement, to recognise a trigger, and the BEGIN/CASE nesting inside it.
@@ -27,9 +33,9 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
         let line_start = || script[..i].rsplit('\n').next().is_some_and(|l| l.trim().is_empty());
         if d == MySql && !code && rest.get(..10).is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER ")) && line_start() {
             let end = skip_to(i, "\n");
-            delimiter = script[i + 10..end].trim().to_owned();
+            *delimiter = script[i + 10..end].trim().to_owned();
             if delimiter.is_empty() {
-                delimiter = ";".into();
+                *delimiter = ";".into();
             }
             i = end;
             start = end;
@@ -62,6 +68,11 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
                     || (first == "CREATE"
                         && words.iter().any(|w| ["FUNCTION", "PROCEDURE", "TRIGGER", "PACKAGE"].contains(&w.as_str())))
             });
+        // So does a T-SQL program, which runs to `GO` or the end.
+        let block = block
+            || (d == MsSql
+                && words.first().is_some_and(|first| first == "CREATE" || first == "ALTER")
+                && words.iter().any(|w| ["FUNCTION", "PROCEDURE", "PROC", "TRIGGER"].contains(&w.as_str())));
         if rest.starts_with(delimiter.as_str()) && depth == 0 && !block {
             if code {
                 out.push(script[start..i].trim().to_owned());
@@ -140,10 +151,11 @@ pub fn split(d: Dialect, script: &str) -> Vec<String> {
         }
         i += 1;
     }
-    if code {
+    if code && last {
         out.push(script[start..].trim().to_owned());
+        start = script.len();
     }
-    out
+    (out, start)
 }
 
 /// The statements of `script` with the byte offset at which each one starts.
