@@ -1128,7 +1128,7 @@ impl Shell {
                 let current = env!("CARGO_PKG_VERSION");
                 this.message = match done {
                     Ok(Ok(Some(latest))) if latest != current => {
-                        cx.open_url("https://github.com/TabishAliMughal/Entity-SQLViewer_utility/releases/latest");
+                        cx.open_url("https://github.com/TabishAliMughal/Entity-DBMS_utility/releases/latest");
                         format!("Version {latest} is available; this is {current}.")
                     }
                     Ok(Ok(Some(_))) => format!("Version {current} is the newest."),
@@ -2716,7 +2716,7 @@ impl Shell {
     }
 
     fn about(&self, cx: &mut Context<Self>) -> AnyElement {
-        const REPOSITORY: &str = "https://github.com/TabishAliMughal/Entity-SQLViewer_utility";
+        const REPOSITORY: &str = "https://github.com/TabishAliMughal/Entity-DBMS_utility";
         let line = |label: &'static str, value: String| {
             h_flex().gap_3().child(div().w(px(90.)).text_color(cx.theme().muted_foreground).child(label)).child(value)
         };

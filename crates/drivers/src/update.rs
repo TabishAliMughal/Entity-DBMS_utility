@@ -2,7 +2,7 @@
 
 use dbms_core::{DbError, Result};
 
-const LATEST: &str = "https://api.github.com/repos/TabishAliMughal/Entity-SQLViewer_utility/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/TabishAliMughal/Entity-DBMS_utility/releases/latest";
 
 /// Version of the newest release; `None` when there is none yet.
 pub async fn latest_release() -> Result<Option<String>> {
