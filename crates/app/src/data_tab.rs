@@ -179,6 +179,11 @@ impl DataTab {
     }
 
     /// What Export writes: the rows as they are on screen.
+    /// The rows as last read, without the filter or changes not saved.
+    pub fn loaded(&self) -> &[Row] {
+        &self.rows
+    }
+
     pub fn data(&self) -> crate::grid::Data {
         let column = |name: &String| dbms_core::ResultColumn { name: name.clone(), data_type: String::new() };
         let row = |r: usize| (0..self.names.len()).map(|c| self.cell(r, c).unwrap_or(Value::Null)).collect();

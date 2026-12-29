@@ -208,6 +208,7 @@ impl QueryTab {
         production: bool,
         row_limit: usize,
         slot: Slot,
+        cx: &mut Context<Self>,
     ) {
         self.production = production;
         self.row_limit = row_limit;
@@ -222,10 +223,15 @@ impl QueryTab {
             self.session = Arc::default();
             // Their rows belong to the connection left behind.
             for set in &mut self.results {
+                // What was saved through the editable view must not turn back into what the query first read.
+                if let Editable::View(view, _) = &set.editable {
+                    Arc::make_mut(&mut set.data).rows = view.read(cx).loaded().to_vec();
+                }
                 if !matches!(set.editable, Editable::Unknown | Editable::No(_)) {
                     set.editable = Editable::No("the connection changed; run the query again".into());
                 }
             }
+            self.show(self.current, cx);
         }
         (self.connection, self.dialect, self.read_only) = (connection, dialect, read_only);
     }

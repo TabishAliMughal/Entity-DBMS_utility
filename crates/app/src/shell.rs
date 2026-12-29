@@ -671,7 +671,7 @@ impl Shell {
             .unwrap_or_default();
         let targets = self.targets(query.read(cx).connection_id.as_deref());
         query.update(cx, |query, cx| {
-            query.connect(bound, production, limit, slot);
+            query.connect(bound, production, limit, slot, cx);
             query.set_targets(targets, cx);
             query.complete_with(catalog, cx);
             cx.notify();
