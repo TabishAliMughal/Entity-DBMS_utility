@@ -29,7 +29,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::admin_tab::AdminTab;
+use crate::admin_tab::{AdminTab, Section};
 use crate::badge::badge;
 use crate::change::{Change, ChangeDialog, ChangeEvent};
 use crate::charts::Charts;
@@ -229,6 +229,8 @@ enum Tool {
     Structure,
     Charts,
     Admin,
+    Status,
+    Users,
     Import,
     Export,
     Search,
@@ -254,7 +256,7 @@ enum Closing {
 const HISTORY_PAGE: usize = 100;
 
 /// Every entry the object and row menus can show, for the Settings page.
-const MENU_ENTRIES: [&str; 36] = [
+const MENU_ENTRIES: [&str; 38] = [
     "New query",
     "Refresh",
     "Disconnect",
@@ -275,6 +277,8 @@ const MENU_ENTRIES: [&str; 36] = [
     "Structure",
     "Statistics",
     "Search data",
+    "Server status",
+    "Users and privileges",
     "New schema…",
     "New database…",
     "Rename…",
@@ -1290,6 +1294,8 @@ impl Shell {
             ("Structure", Tool::Structure),
             ("Statistics", Tool::Charts),
             (admin, Tool::Admin),
+            ("Server status", Tool::Status),
+            ("Users and privileges", Tool::Users),
             ("Import data…", Tool::Import),
             ("Export data…", Tool::Export),
             ("Search data", Tool::Search),
@@ -1396,8 +1402,13 @@ impl Shell {
                 let view = cx.new(|cx| Charts::new(ctx, window, cx));
                 self.add_tool("Statistics".into(), "chart-pie", id, view, window, cx);
             }
-            Tool::Admin => {
-                let view = cx.new(|cx| AdminTab::new(ctx, schema, window, cx));
+            Tool::Admin | Tool::Status | Tool::Users => {
+                let open = match tool {
+                    Tool::Status => Some(Section::Status),
+                    Tool::Users => Some(Section::Users),
+                    _ => None,
+                };
+                let view = cx.new(|cx| AdminTab::new(ctx, schema, open, window, cx));
                 self.add_tool("Administration".into(), "user", id, view, window, cx);
             }
             Tool::Import => {

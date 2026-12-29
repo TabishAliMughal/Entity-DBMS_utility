@@ -1757,7 +1757,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbms-app"
-version = "26.12.30"
+version = "26.12.31"
 dependencies = [
  "anyhow",
  "dbms-core",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "dbms-core"
-version = "26.12.30"
+version = "26.12.31"
 dependencies = [
  "async-trait",
  "csv",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "dbms-drivers"
-version = "26.12.30"
+version = "26.12.31"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "dbms-drivers-extra"
-version = "26.12.30"
+version = "26.12.31"
 dependencies = [
  "async-stream",
  "async-trait",

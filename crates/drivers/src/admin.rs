@@ -4,6 +4,7 @@
 use std::future::poll_fn;
 
 use async_trait::async_trait;
+use dbms_core::ResultColumn;
 use dbms_core::{Admin, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Result, StatKind};
 
 const MYSQL_SYSTEM: &str = "('mysql','sys','performance_schema','information_schema','metrics_schema')";
@@ -123,6 +124,135 @@ pub fn user_sql(engine: Engine, action: UserAction, user: &str, password: &str, 
     }
 }
 
+/// What a privilege is given on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Server,
+    Database,
+    Schema,
+    Table,
+}
+
+impl Level {
+    pub const ALL: [Self; 4] = [Self::Server, Self::Database, Self::Schema, Self::Table];
+}
+
+/// The privileges offered at a level; empty where the engine has no such level.
+pub fn privilege_names(engine: Engine, level: Level) -> &'static [&'static str] {
+    use Level::*;
+    match (engine.dialect(), level) {
+        (Dialect::MySql, Server) => &["ALL PRIVILEGES", "SELECT", "PROCESS", "RELOAD", "CREATE USER", "SHOW DATABASES"],
+        (Dialect::MySql, Database) => {
+            &["ALL PRIVILEGES", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "INDEX", "EXECUTE"]
+        }
+        (Dialect::MySql, Table) => {
+            &["ALL PRIVILEGES", "SELECT", "INSERT", "UPDATE", "DELETE", "ALTER", "DROP", "INDEX"]
+        }
+        // Attributes of the role.
+        (Dialect::Postgres, Server) => &["CREATEDB", "CREATEROLE", "LOGIN", "REPLICATION", "SUPERUSER"],
+        (Dialect::Postgres, Database) => &["CONNECT", "CREATE", "TEMPORARY", "ALL"],
+        (Dialect::Postgres, Schema) => &["USAGE", "CREATE", "ALL"],
+        (Dialect::Postgres, Table) => &["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "ALL"],
+        (Dialect::MsSql, Server) => &["VIEW SERVER STATE", "VIEW ANY DATABASE", "ALTER ANY LOGIN", "CONNECT SQL"],
+        (Dialect::MsSql, Database) => &["CONNECT", "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "CREATE TABLE"],
+        (Dialect::MsSql, Schema | Table) => &["SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "ALTER", "CONTROL"],
+        _ => &[],
+    }
+}
+
+/// Grants or revokes one of `privilege_names`. `target` is the database or schema, or for a table
+/// `schema.table`. `None` if something is missing or the engine has no such thing.
+pub fn grant_sql(
+    engine: Engine,
+    grant: bool,
+    privilege: &str,
+    level: Level,
+    target: &str,
+    user: &str,
+) -> Option<String> {
+    let d = engine.dialect();
+    // Only the listed words are ever written into a statement as they are.
+    let privilege = privilege_names(engine, level).iter().find(|p| **p == privilege)?;
+    if user.is_empty() || (level != Level::Server && target.is_empty()) {
+        return None;
+    }
+    let table = || target.split_once('.').map(|(s, t)| d.qualify(Some(s), t));
+    let (verb, way) = if grant { ("GRANT", "TO") } else { ("REVOKE", "FROM") };
+    Some(match (d, level) {
+        (Dialect::MySql, _) => {
+            let on = match level {
+                Level::Server => "*.*".to_owned(),
+                Level::Table => table()?,
+                _ => format!("{}.*", d.quote(target)),
+            };
+            format!("{verb} {privilege} ON {on} {way} {}", account(user))
+        }
+        (Dialect::Postgres, Level::Server) => {
+            let not = if grant { "" } else { "NO" };
+            format!("ALTER ROLE {} {not}{privilege}", d.quote(user))
+        }
+        (Dialect::Postgres, _) => {
+            let on = match level {
+                Level::Database => format!("DATABASE {}", d.quote(target)),
+                Level::Schema => format!("SCHEMA {}", d.quote(target)),
+                _ => format!("TABLE {}", table()?),
+            };
+            format!("{verb} {privilege} ON {on} {way} {}", d.quote(user))
+        }
+        (Dialect::MsSql, Level::Server) => {
+            // Server permissions are given from `master`; this runs there without moving the session.
+            let inner = format!("{verb} {privilege} {way} {}", d.quote(user));
+            format!("EXEC master..sp_executesql {}", d.literal(&inner))
+        }
+        (Dialect::MsSql, _) => {
+            let on = match level {
+                // The database the connection is in.
+                Level::Database => String::new(),
+                Level::Schema => format!(" ON SCHEMA::{}", d.quote(target)),
+                _ => format!(" ON OBJECT::{}", table()?),
+            };
+            format!("{verb} {privilege}{on} {way} {}", d.quote(user))
+        }
+        _ => return None,
+    })
+}
+
+/// MySQL's `'name'@'host'`.
+fn account(user: &str) -> String {
+    let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
+    format!("{}@{}", Dialect::MySql.literal(name), Dialect::MySql.literal(host))
+}
+
+/// Puts `user` into `role` or takes them out. On SQL Server `server` picks a server role.
+pub fn member_sql(engine: Engine, add: bool, role: &str, user: &str, server: bool) -> Option<String> {
+    let d = engine.dialect();
+    if role.is_empty() || user.is_empty() {
+        return None;
+    }
+    let (verb, way) = if add { ("GRANT", "TO") } else { ("REVOKE", "FROM") };
+    Some(match d {
+        Dialect::MySql => format!("{verb} {} {way} {}", account(role), account(user)),
+        Dialect::Postgres => format!("{verb} {} {way} {}", d.quote(role), d.quote(user)),
+        Dialect::MsSql => {
+            let change = if add { "ADD" } else { "DROP" };
+            let kind = if server { "SERVER ROLE" } else { "ROLE" };
+            let inner = format!("ALTER {kind} {} {change} MEMBER {}", d.quote(role), d.quote(user));
+            if server { format!("EXEC master..sp_executesql {}", d.literal(&inner)) } else { inner }
+        }
+        _ => return None,
+    })
+}
+
+/// The statement stopping what a session is running, leaving the session open.
+pub fn cancel_sql(engine: Engine, id: &str) -> Option<String> {
+    let id = id.parse::<u64>().ok()?;
+    match engine.dialect() {
+        Dialect::MySql => Some(format!("KILL QUERY {id}")),
+        Dialect::Postgres if engine != Engine::CockroachDb => Some(format!("SELECT pg_cancel_backend({id})")),
+        _ => None,
+    }
+}
+
 /// Views a user may lack the privilege or setting for: say what is needed instead of the raw error.
 async fn fetch_view(driver: &dyn Driver, sql: &str, hint: &str) -> Result<DataSet> {
     fetch(driver, sql).await.map_err(|error| match error {
@@ -138,7 +268,13 @@ pub(crate) async fn fetch(driver: &dyn Driver, sql: &str) -> Result<DataSet> {
     while let Some(chunk) = poll_fn(|cx| result.rows.as_mut().poll_next(cx)).await {
         rows.extend(chunk?);
     }
-    Ok(DataSet { columns: result.columns, rows })
+    let mut columns = result.columns;
+    // MySQL names no columns for statements such as `SHOW GRANTS`, which would hide the rows.
+    if columns.is_empty() {
+        let width = rows.first().map_or(0, Vec::len);
+        columns = (1..=width).map(|i| ResultColumn { name: format!("result {i}"), data_type: String::new() }).collect();
+    }
+    Ok(DataSet { columns, rows })
 }
 
 /// The statement behind a view, and what to tell the user when the server refuses it.
@@ -439,13 +575,20 @@ fn privileges_sql(engine: Engine, user: &str) -> Option<String> {
             format!("SHOW GRANTS FOR {}@{}", d.literal(user), d.literal(host))
         }
         Dialect::Postgres => format!(
-            "SELECT 'member of ' || g.rolname AS privilege, '' AS object FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = {name} UNION ALL SELECT privilege_type::text, (table_schema || '.' || table_name)::text FROM information_schema.role_table_grants WHERE grantee = {name} ORDER BY 2, 1"
+            "SELECT 'member of ' || g.rolname AS privilege, '' AS object FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = {name} \
+             UNION ALL SELECT concat_ws(' ', CASE WHEN rolsuper THEN 'SUPERUSER' END, CASE WHEN rolcreatedb THEN 'CREATEDB' END, CASE WHEN rolcreaterole THEN 'CREATEROLE' END, CASE WHEN rolcanlogin THEN 'LOGIN' END, CASE WHEN rolreplication THEN 'REPLICATION' END), 'server' FROM pg_roles WHERE rolname = {name} \
+             UNION ALL SELECT a.privilege_type, 'database ' || d.datname FROM pg_database d, aclexplode(d.datacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE r.rolname = {name} \
+             UNION ALL SELECT a.privilege_type, 'schema ' || n.nspname FROM pg_namespace n, aclexplode(n.nspacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE r.rolname = {name} \
+             UNION ALL SELECT privilege_type::text, (table_schema || '.' || table_name)::text FROM information_schema.role_table_grants WHERE grantee = {name} ORDER BY 2, 1"
         ),
         Dialect::Redshift => format!(
             "SELECT privilege_type, namespace_name, relation_name FROM svv_relation_privileges WHERE identity_name = {name}"
         ),
         Dialect::MsSql => format!(
-            "SELECT p.permission_name COLLATE DATABASE_DEFAULT AS privilege, p.state_desc COLLATE DATABASE_DEFAULT AS state, p.class_desc COLLATE DATABASE_DEFAULT AS class, OBJECT_NAME(p.major_id) COLLATE DATABASE_DEFAULT AS object FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id WHERE u.name = {name} UNION ALL SELECT 'member of ' + r.name COLLATE DATABASE_DEFAULT, 'GRANT', 'SERVER_ROLE', NULL FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals u ON u.principal_id = m.member_principal_id WHERE u.name = {name}"
+            "SELECT p.permission_name COLLATE DATABASE_DEFAULT AS privilege, p.state_desc COLLATE DATABASE_DEFAULT AS state, p.class_desc COLLATE DATABASE_DEFAULT AS class, CASE p.class WHEN 3 THEN SCHEMA_NAME(p.major_id) ELSE OBJECT_NAME(p.major_id) END COLLATE DATABASE_DEFAULT AS object FROM sys.database_permissions p JOIN sys.database_principals u ON u.principal_id = p.grantee_principal_id WHERE u.name = {name} \
+             UNION ALL SELECT p.permission_name COLLATE DATABASE_DEFAULT, p.state_desc COLLATE DATABASE_DEFAULT, 'SERVER', NULL FROM sys.server_permissions p JOIN sys.server_principals u ON u.principal_id = p.grantee_principal_id WHERE u.name = {name} \
+             UNION ALL SELECT 'member of ' + r.name COLLATE DATABASE_DEFAULT, 'GRANT', 'SERVER_ROLE', NULL FROM sys.server_role_members m JOIN sys.server_principals r ON r.principal_id = m.role_principal_id JOIN sys.server_principals u ON u.principal_id = m.member_principal_id WHERE u.name = {name} \
+             UNION ALL SELECT 'member of ' + r.name COLLATE DATABASE_DEFAULT, 'GRANT', 'DATABASE_ROLE', NULL FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = {name}"
         ),
         Dialect::Oracle => format!(
             "SELECT granted_role AS privilege, NULL AS object FROM user_role_privs WHERE username = {name} UNION ALL SELECT privilege, NULL FROM user_sys_privs WHERE username = {name} UNION ALL SELECT privilege, table_schema || '.' || table_name FROM all_tab_privs WHERE grantee = {name}"
@@ -596,5 +739,30 @@ mod tests {
             assert_eq!(privileges_sql(engine, "u").is_some(), has, "{engine:?}");
             assert_eq!(stat_sql(engine, StatKind::Sessions).is_some(), has, "{engine:?}");
         }
+    }
+
+    #[test]
+    fn grants_quote_names_and_take_only_listed_privileges() {
+        use Level::*;
+        let pg = |p, l, t| grant_sql(Engine::PostgreSql, true, p, l, t, "a\"b");
+        assert_eq!(pg("SELECT", Table, "s.t\"x").unwrap(), "GRANT SELECT ON TABLE \"s\".\"t\"\"x\" TO \"a\"\"b\"");
+        assert_eq!(pg("CREATEDB", Server, "").unwrap(), "ALTER ROLE \"a\"\"b\" CREATEDB");
+        assert_eq!(pg("SELECT; DROP TABLE t", Table, "s.t"), None);
+        assert_eq!(pg("SELECT", Table, "no_schema"), None);
+        assert_eq!(
+            grant_sql(Engine::MySql, false, "SELECT", Database, "d`b", "o'x@localhost").unwrap(),
+            "REVOKE SELECT ON `d``b`.* FROM 'o''x'@'localhost'"
+        );
+        assert_eq!(
+            grant_sql(Engine::SqlServer, true, "VIEW SERVER STATE", Server, "", "u'").unwrap(),
+            "EXEC master..sp_executesql N'GRANT VIEW SERVER STATE TO [u'']'"
+        );
+        assert_eq!(
+            member_sql(Engine::SqlServer, true, "db_owner", "u]", false).unwrap(),
+            "ALTER ROLE [db_owner] ADD MEMBER [u]]]"
+        );
+        assert_eq!(member_sql(Engine::Sqlite, true, "r", "u", false), None);
+        assert_eq!(cancel_sql(Engine::MySql, "7").unwrap(), "KILL QUERY 7");
+        assert_eq!(cancel_sql(Engine::PostgreSql, "7; --"), None);
     }
 }

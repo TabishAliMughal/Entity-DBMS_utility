@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use dbms_core::Driver;
 use dbms_core::transfer::plain;
 use dbms_core::{DataSet, Dialect, Engine, Result, StatKind};
-use dbms_drivers::admin::{UserAction, maintenance, user_sql};
+use dbms_drivers::admin::{
+    Level, UserAction, cancel_sql, grant_sql, maintenance, member_sql, privilege_names, user_sql,
+};
 use dbms_drivers::service::{self, Action, Service, State};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Editor, EditorState, Input};
@@ -14,15 +16,22 @@ use gpui_kit::component::table::TableEvent;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::tool::{self, Ctx, ToolEvent, button, fetch};
+use crate::tool::{self, Ctx, ToolEvent, button, fetch, picker};
 use crate::{config_file, data, rt};
 
+/// Between automatic refreshes.
+const REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+const LOADING: &str = "Loading…";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
+pub enum Section {
+    Status,
+    Locks,
     Users,
     Variables,
     Processes,
-    Server,
+    Databases,
     Logs,
     Maintenance,
     Config,
@@ -80,22 +89,51 @@ async fn variables(driver: &dyn Driver) -> Result<DataSet> {
     }
 }
 
-fn server_sql(d: Dialect) -> &'static str {
+/// Version, uptime and connections, in one row.
+fn info_sql(d: Dialect) -> &'static str {
     match d {
         Dialect::MySql => {
-            "SELECT VERSION() AS version, @@hostname AS host, @@port AS port, @@datadir AS data_folder, (SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Uptime') AS uptime_seconds"
+            "SELECT VERSION() AS version, @@hostname AS host, @@port AS port, (SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Uptime') AS uptime_seconds, (SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Threads_connected') AS connections, @@max_connections AS max_connections, @@datadir AS data_folder"
         }
         Dialect::Postgres => {
-            "SELECT d.datname AS database, pg_database_size(d.datname) AS bytes, version() AS server, floor(extract(epoch FROM now() - pg_postmaster_start_time())) AS uptime_seconds FROM pg_database d WHERE NOT d.datistemplate ORDER BY 1"
+            "SELECT version() AS version, floor(extract(epoch FROM now() - pg_postmaster_start_time())) AS uptime_seconds, (SELECT count(*) FROM pg_stat_activity) AS connections, current_setting('max_connections') AS max_connections"
         }
         Dialect::MsSql => {
-            "SELECT d.name AS [database], SUM(CAST(f.size AS bigint)) * 8192 AS bytes, @@SERVERNAME AS server FROM sys.databases d JOIN sys.master_files f ON f.database_id = d.database_id GROUP BY d.name ORDER BY 1"
+            "SELECT @@VERSION AS version, DATEDIFF(second, sqlserver_start_time, SYSDATETIME()) AS uptime_seconds, (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1) AS sessions, @@SERVERNAME AS server FROM sys.dm_os_sys_info"
         }
         Dialect::Oracle => "SELECT banner FROM v$version",
         Dialect::ClickHouse => "SELECT version() AS version, hostName() AS host, uptime() AS uptime_seconds",
         Dialect::Sqlite => "SELECT sqlite_version() AS version",
         Dialect::DuckDb => "SELECT version() AS version",
         _ => "SELECT CURRENT_VERSION() AS version",
+    }
+}
+
+/// Databases and their sizes.
+fn sizes_sql(d: Dialect) -> Option<&'static str> {
+    match d {
+        Dialect::MySql => Some(
+            "SELECT s.schema_name AS database_name, COALESCE(SUM(t.data_length + t.index_length), 0) AS bytes, COUNT(t.table_name) AS tables FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name ORDER BY 1",
+        ),
+        // A database one may not connect to has no readable size.
+        Dialect::Postgres => Some(
+            "SELECT datname AS database, CASE WHEN has_database_privilege(datname, 'CONNECT') THEN pg_database_size(datname) END AS bytes FROM pg_database WHERE NOT datistemplate ORDER BY 1",
+        ),
+        Dialect::MsSql => Some(
+            "SELECT d.name AS [database], SUM(CAST(f.size AS bigint)) * 8192 AS bytes FROM sys.databases d JOIN sys.master_files f ON f.database_id = d.database_id GROUP BY d.name ORDER BY 1",
+        ),
+        _ => None,
+    }
+}
+
+/// A refusal for want of a permission is said as such, and never with the password in it.
+fn explain(error: String, password: &str) -> String {
+    let error = if password.is_empty() { error } else { error.replace(password, "********") };
+    let lower = error.to_ascii_lowercase();
+    if ["permission", "denied", "privilege", "must be superuser", "not allowed"].iter().any(|w| lower.contains(w)) {
+        format!("The connected account lacks the permission for this. {error}")
+    } else {
+        error
     }
 }
 
@@ -118,6 +156,7 @@ pub struct AdminTab {
     section: Section,
     grid: tool::DataView,
     detail: tool::DataView,
+    /// The second grid: privileges, or the server's counters.
     data: DataSet,
     selected: Option<usize>,
     name: Entity<gpui_kit::component::input::InputState>,
@@ -126,6 +165,13 @@ pub struct AdminTab {
     value: Entity<gpui_kit::component::input::InputState>,
     password: Entity<gpui_kit::component::input::InputState>,
     target: Entity<gpui_kit::component::input::InputState>,
+    role: Entity<gpui_kit::component::input::InputState>,
+    /// What the privilege is given on.
+    scope: Entity<gpui_kit::component::input::InputState>,
+    level: Level,
+    privilege: &'static str,
+    /// Refreshing by itself while set.
+    auto: Option<Task<()>>,
     /// Statements waiting for Apply, with what is shown of them.
     pending: Vec<String>,
     shown: String,
@@ -146,7 +192,7 @@ pub struct AdminTab {
 impl EventEmitter<ToolEvent> for AdminTab {}
 
 impl AdminTab {
-    pub fn new(ctx: Ctx, schema: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(ctx: Ctx, schema: String, open: Option<Section>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = tool::data_view(window, cx);
         let events = vec![cx.subscribe_in(&grid, window, |this, _, event: &TableEvent, window, cx| {
             if let TableEvent::SelectCell(row, _) | TableEvent::SelectRow(row) = *event {
@@ -156,7 +202,16 @@ impl AdminTab {
         let password = tool::input(window, cx, "Password", "");
         password.update(cx, |input, cx| input.set_masked(true, window, cx));
         let mut tab = Self {
-            section: if ctx.driver().capabilities().has_users { Section::Users } else { Section::Variables },
+            section: open.unwrap_or(if ctx.driver().capabilities().has_users {
+                Section::Users
+            } else {
+                Section::Variables
+            }),
+            role: tool::input(window, cx, "Role", ""),
+            scope: tool::input(window, cx, "Database, schema or schema.table", ""),
+            level: Level::Database,
+            privilege: "",
+            auto: None,
             grid,
             detail: tool::data_view(window, cx),
             data: DataSet::default(),
@@ -232,10 +287,29 @@ impl AdminTab {
         self.load(cx);
     }
 
+    /// Whether the engine has anything to show in this section.
+    fn applies(&self, section: Section) -> bool {
+        self.ctx.driver().capabilities().has_users
+            || !matches!(section, Section::Status | Section::Locks | Section::Users | Section::Processes)
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        let (connection, section, dialect) = (self.ctx.connection.clone(), self.section, self.ctx.dialect);
         tool::show(&self.grid, &DataSet::default(), cx);
         tool::show(&self.detail, &DataSet::default(), cx);
+        // Sizes can take long on a server with many tables.
+        if self.message.is_empty() && self.applies(self.section) {
+            self.message = LOADING.into();
+        }
+        self.fill(cx);
+    }
+
+    /// Reads the section again, leaving what is shown until the new rows are there.
+    fn fill(&mut self, cx: &mut Context<Self>) {
+        let (connection, section, dialect) = (self.ctx.connection.clone(), self.section, self.ctx.dialect);
+        if !self.applies(section) {
+            cx.notify();
+            return;
+        }
         if section == Section::Config {
             self.find_config(cx);
         }
@@ -252,7 +326,9 @@ impl AdminTab {
                 Section::Users => driver.admin().await?.users().await,
                 Section::Variables => variables(driver).await,
                 Section::Processes => driver.stats(StatKind::Sessions).await,
-                Section::Server => fetch(driver, server_sql(dialect)).await,
+                Section::Locks => driver.stats(StatKind::Locks).await,
+                Section::Status => fetch(driver, info_sql(dialect)).await,
+                Section::Databases => fetch(driver, sizes_sql(dialect).unwrap_or_default()).await,
                 _ => fetch(driver, log_sql(dialect).unwrap_or_default()).await,
             }
         };
@@ -263,7 +339,8 @@ impl AdminTab {
             match result {
                 Ok(data) => {
                     tool::show(&this.grid, &data, cx);
-                    if this.message.is_empty() {
+                    this.selected = None;
+                    if this.message.is_empty() || this.message == LOADING || this.auto.is_some() {
                         let done = if section == Section::Logs && data.rows.is_empty() {
                             "No log lines: the server is not writing a log file that can be read over SQL.".to_owned()
                         } else {
@@ -273,9 +350,45 @@ impl AdminTab {
                     }
                     this.data = data;
                 }
-                Err(e) => this.report(Err(e), ""),
+                Err(e) => (this.message, this.failed) = (explain(e.to_string(), ""), true),
             }
         });
+        if section == Section::Status {
+            let connection = self.ctx.connection.clone();
+            let work = async move { connection.driver.stats(StatKind::ServerStatus).await };
+            tool::run(cx, work, move |this, result, cx| {
+                if this.section != section {
+                    return;
+                }
+                match result {
+                    Ok(data) => tool::show(&this.detail, &data, cx),
+                    Err(e) => (this.message, this.failed) = (explain(e.to_string(), ""), true),
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_auto(&mut self, cx: &mut Context<Self>) {
+        self.auto = match self.auto {
+            Some(_) => None,
+            None => Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(REFRESH).await;
+                    let refreshed = this.update(cx, |this, cx| {
+                        // A chosen session must not move under the pointer.
+                        let live = matches!(this.section, Section::Status | Section::Locks | Section::Databases)
+                            || (this.section == Section::Processes && this.selected.is_none());
+                        if live {
+                            this.fill(cx);
+                        }
+                    });
+                    if refreshed.is_err() {
+                        return;
+                    }
+                }
+            })),
+        };
         cx.notify();
     }
 
@@ -374,18 +487,19 @@ impl AdminTab {
         }
         let (connection, statements) = (self.ctx.connection.clone(), std::mem::take(&mut self.pending));
         self.shown.clear();
+        let password = self.password.read(cx).value().to_string();
         let work = async move {
             for statement in statements {
                 connection.driver.execute(&statement).await?;
             }
             Ok(())
         };
-        tool::run(cx, work, |this, result, cx| {
-            let ok = result.is_ok();
-            this.report(result, "Done.");
-            if ok {
+        tool::run(cx, work, move |this, result, cx| match result {
+            Ok(()) => {
+                this.report(Ok(()), "Done.");
                 this.load(cx);
             }
+            Err(e) => (this.message, this.failed) = (explain(e.to_string(), &password), true),
         });
         cx.notify();
     }
@@ -469,6 +583,118 @@ impl AdminTab {
         v_flex().flex_1().min_h_0().p_3().gap_2().text_sm().children(empty).children(rows)
     }
 
+    fn propose_grant(&mut self, statement: Option<String>, cx: &mut Context<Self>) {
+        match statement {
+            Some(statement) => {
+                self.message.clear();
+                self.propose(vec![statement], cx);
+            }
+            None => {
+                (self.message, self.failed) =
+                    ("Choose a user, and the privilege and target, or the role.".into(), true);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Privileges by level and role membership, where the engine has them.
+    fn grant_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let engine = self.ctx.engine;
+        let levels: Vec<Level> = Level::ALL.into_iter().filter(|l| !privilege_names(engine, *l).is_empty()).collect();
+        if levels.is_empty() {
+            return None;
+        }
+        let names = privilege_names(engine, self.level);
+        let privilege = names.iter().find(|p| **p == self.privilege).or(names.first()).copied().unwrap_or("");
+        let level_names = levels.iter().map(|l| format!("{l:?}")).collect();
+        let privilege_list = names.iter().map(|p| (*p).to_owned()).collect();
+        let hint = match self.level {
+            Level::Server => None,
+            Level::Database if self.ctx.dialect == Dialect::MsSql => None,
+            _ => Some(div().w(px(180.)).max_w_full().child(Input::new(&self.scope).small())),
+        };
+        let change = |id: &'static str, label: &'static str, grant: bool, cx: &mut Context<Self>| {
+            button(id, label).on_click(cx.listener(move |this, _, _, cx| {
+                // Where the database needs no name, any will do.
+                let mut target = tool::text(&this.scope, cx);
+                if this.level == Level::Database && this.ctx.dialect == Dialect::MsSql {
+                    target = "current".into();
+                }
+                let user = tool::text(&this.name, cx);
+                let statement = grant_sql(this.ctx.engine, grant, privilege, this.level, &target, &user);
+                this.propose_grant(statement, cx);
+            }))
+        };
+        let member = |id: &'static str, label: &'static str, add: bool, cx: &mut Context<Self>| {
+            button(id, label).on_click(cx.listener(move |this, _, _, cx| {
+                let statement = member_sql(
+                    this.ctx.engine,
+                    add,
+                    &tool::text(&this.role, cx),
+                    &tool::text(&this.name, cx),
+                    this.level == Level::Server,
+                );
+                this.propose_grant(statement, cx);
+            }))
+        };
+        Some(
+            tool::bar(cx)
+                .child(div().text_sm().child("On"))
+                .child(picker(
+                    cx,
+                    "level",
+                    &format!("{:?}", self.level),
+                    level_names,
+                    move |this: &mut Self, i, _, _| {
+                        if let Some(level) = levels.get(i) {
+                            this.level = *level;
+                        }
+                    },
+                ))
+                .child(picker(cx, "privilege", privilege, privilege_list, |this: &mut Self, i, _, _| {
+                    if let Some(name) = privilege_names(this.ctx.engine, this.level).get(i) {
+                        this.privilege = name;
+                    }
+                }))
+                .children(hint)
+                .child(change("grant", "Grant", true, cx))
+                .child(change("take", "Revoke", false, cx))
+                .child(div().w(px(150.)).max_w_full().child(Input::new(&self.role).small()))
+                .child(member("join", "Add to role", true, cx))
+                .child(member("leave", "Remove from role", false, cx)),
+        )
+    }
+
+    /// Stops the statement of the chosen session.
+    fn cancel_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected else { return };
+        let Some(id) = self.data.rows.get(row).and_then(|r| r.first()).and_then(plain) else { return };
+        let Some(sql) = cancel_sql(self.ctx.engine, &id) else { return };
+        let question = format!("Cancel the running query of session {id}?");
+        let answer = window.prompt(PromptLevel::Warning, &question, Some(&sql), &["Cancel query", "Keep it"], cx);
+        let ctx = self.ctx.clone();
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |_, cx| {
+                let work = async move {
+                    ctx.writable()?;
+                    ctx.driver().execute(&sql).await.map(drop)
+                };
+                tool::run(cx, work, |this, result, cx| {
+                    match result {
+                        Ok(()) => this.report(Ok(()), "Asked the server to cancel the query."),
+                        Err(e) => (this.message, this.failed) = (explain(e.to_string(), ""), true),
+                    }
+                    this.selected = None;
+                    this.fill(cx);
+                });
+            });
+        })
+        .detach();
+    }
+
     fn kill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.selected else { return };
         let Some(id) = self.data.rows.get(row).and_then(|r| r.first()).and_then(plain) else { return };
@@ -503,14 +729,18 @@ impl Render for AdminTab {
         let mut sections = Vec::new();
         if users {
             sections.extend([
-                (Section::Users, "Users"),
+                (Section::Status, "Server status"),
+                (Section::Processes, "Activity"),
+                (Section::Locks, "Locks"),
+                (Section::Users, "Users and privileges"),
                 (Section::Variables, "Variables"),
-                (Section::Processes, "Processes"),
             ]);
         } else {
             sections.push((Section::Variables, "Settings"));
         }
-        sections.push((Section::Server, "Server"));
+        if sizes_sql(self.ctx.dialect).is_some() {
+            sections.push((Section::Databases, "Database sizes"));
+        }
         if log_sql(self.ctx.dialect).is_some() {
             sections.push((Section::Logs, "Logs"));
         }
@@ -530,6 +760,11 @@ impl Render for AdminTab {
                     .on_click(cx.listener(move |this, _, _, cx| this.open(which, cx)))
             }))
             .child(div().flex_1())
+            .children(users.then(|| {
+                button("auto", "Auto refresh")
+                    .selected(self.auto.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto(cx)))
+            }))
             .child(button("refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| this.open(this.section, cx))));
         let field = |input: &Entity<gpui_kit::component::input::InputState>, width: f32| {
             div().w(px(width)).child(Input::new(input).small())
@@ -563,11 +798,21 @@ impl Render for AdminTab {
                 ))
             }
             Section::Processes => Some(
-                tool::bar(cx).child(
-                    button("kill", "End selected session")
-                        .disabled(self.selected.is_none() || self.ctx.read_only)
-                        .on_click(cx.listener(|this, _, window, cx| this.kill(window, cx))),
-                ),
+                tool::bar(cx)
+                    .child(
+                        button("cancel-query", "Cancel query")
+                            .disabled(
+                                self.selected.is_none()
+                                    || self.ctx.read_only
+                                    || cancel_sql(self.ctx.engine, "1").is_none(),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel_query(window, cx))),
+                    )
+                    .child(
+                        button("kill", "End selected session")
+                            .disabled(self.selected.is_none() || self.ctx.read_only)
+                            .on_click(cx.listener(|this, _, window, cx| this.kill(window, cx))),
+                    ),
             ),
             Section::Maintenance => {
                 let table = tool::text(&self.table, cx);
@@ -615,7 +860,24 @@ impl Render for AdminTab {
                 )
                 .child(div().flex_1().min_h_0().child(tool::preview(&self.shown, cx)))
         });
-        let body = if section == Section::Service {
+        let applies = self.applies(section);
+        let grants = (section == Section::Users && applies).then(|| self.grant_bar(cx)).flatten();
+        let tools = tools.filter(|_| applies);
+        let body = if !applies {
+            let engine = self.ctx.engine.name();
+            div().flex_1().p_3().text_sm().child(format!(
+                "Not applicable: {engine} has no server of its own to watch, and no users or privileges."
+            ))
+        } else if section == Section::Status {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(tool::grid(&self.grid))
+                .child(tool::heading("Counters").px_3())
+                .child(tool::grid(&self.detail))
+        } else if section == Section::Service {
             self.service_list(cx)
         } else if section == Section::Maintenance {
             div().flex_1().p_3().text_sm().child("Name a table, pick an action, read the statement and apply it.")
@@ -633,11 +895,14 @@ impl Render for AdminTab {
         } else {
             div().flex_1().min_h_0().flex().flex_col().child(tool::grid(&self.grid))
         };
-        v_flex().size_full().child(tabs).children(tools).children(proposal).child(body).child(tool::status(
-            &self.message,
-            self.failed,
-            cx,
-        ))
+        v_flex()
+            .size_full()
+            .child(tabs)
+            .children(tools)
+            .children(grants)
+            .children(proposal)
+            .child(body)
+            .child(tool::status(&self.message, self.failed, cx))
     }
 }
 
@@ -660,5 +925,13 @@ mod tests {
         }
         assert!(variable_sql(Engine::MySql, "a; DROP TABLE t", "1").is_empty());
         assert_eq!(variable_sql(Engine::MySql, "max_connections", "200"), ["SET GLOBAL max_connections = 200"]);
+    }
+
+    #[test]
+    fn refusals_are_said_as_such_and_never_show_the_password() {
+        let said = super::explain("access denied near 'pw1'".into(), "pw1");
+        assert!(said.starts_with("The connected account lacks"), "{said}");
+        assert!(!said.contains("pw1"));
+        assert_eq!(super::explain("syntax error".into(), ""), "syntax error");
     }
 }
