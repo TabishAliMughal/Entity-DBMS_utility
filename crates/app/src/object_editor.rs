@@ -1,11 +1,11 @@
 //! Editors for databases, views, routines, triggers, sequences and events: the script is the
 //! preview, started from the current definition or from a template of the dialect.
 
+use dbms_core::{Dialect, Engine, ObjectRef};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
 use gpui_kit::*;
-use sqv_core::{Dialect, Engine, ObjectRef};
 
 use crate::tool::{self, Ctx, ToolEvent, button};
 
@@ -226,7 +226,7 @@ impl ObjectEditor {
         if statements.is_empty() {
             return;
         }
-        let destructive = statements.iter().any(|s| sqv_core::sql::first_word(s) == "DROP");
+        let destructive = statements.iter().any(|s| dbms_core::sql::first_word(s) == "DROP");
         let answer = destructive.then(|| {
             window.prompt(
                 PromptLevel::Warning,
@@ -315,7 +315,7 @@ impl Render for ObjectEditor {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::{Dialect, ObjectRef};
+    use dbms_core::{Dialect, ObjectRef};
 
     use super::{Kind, batches, replacing};
 

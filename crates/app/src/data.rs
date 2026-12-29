@@ -1,4 +1,4 @@
-//! What the app keeps on disk, in `%APPDATA%\EntitySQLViewer` (`SQV_DATA_DIR` moves it).
+//! What the app keeps on disk, in `%APPDATA%\EntityDBMS` (`SQV_DATA_DIR` moves it).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,44 @@ const HISTORY: usize = 200;
 
 pub fn dir() -> PathBuf {
     std::env::var_os("SQV_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from).join("EntitySQLViewer")
+        std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from).join("EntityDBMS")
     })
+}
+
+/// Copies the files of the folder the app used as "Entity SQL Viewer", once. The old folder stays.
+pub fn migrate() {
+    if std::env::var_os("SQV_DATA_DIR").is_none()
+        && let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from)
+        && let Err(e) = copy_once(&roaming.join("EntitySQLViewer"), &dir())
+    {
+        log(&format!("cannot copy the data of the old version: {e}"));
+    }
+}
+
+/// Until `connections.toml` is there: it goes last, so that a copy cut short is finished next time.
+fn copy_once(old: &Path, new: &Path) -> std::io::Result<()> {
+    let done = new.join("connections.toml");
+    if done.exists() || !old.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(new)?;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        // Logs and the running app's lock stay behind.
+        let wanted = entry.file_type()?.is_file() && !text.starts_with("instance.") && text != "connections.toml";
+        if wanted && !new.join(&name).exists() {
+            std::fs::copy(entry.path(), new.join(name))?;
+        }
+    }
+    let connections = old.join("connections.toml");
+    if connections.is_file() {
+        let partial = new.join("connections.partial");
+        std::fs::copy(connections, &partial)?;
+        std::fs::rename(partial, done)?;
+    }
+    Ok(())
 }
 
 pub fn connections_file() -> PathBuf {
@@ -211,6 +247,24 @@ fn save_to<T: Serialize>(file: &Path, value: &T) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_old_folder_is_copied_once_and_kept() {
+        let root = std::env::temp_dir().join(format!("dbms-migrate-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(old.join("logs")).unwrap();
+        for file in ["connections.toml", "settings.toml", "instance.lock"] {
+            std::fs::write(old.join(file), file).unwrap();
+        }
+        copy_once(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("connections.toml")).unwrap(), "connections.toml");
+        assert!(new.join("settings.toml").exists() && !new.join("instance.lock").exists());
+        assert!(old.join("connections.toml").exists());
+        std::fs::write(new.join("connections.toml"), "changed").unwrap();
+        copy_once(&old, &new).unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("connections.toml")).unwrap(), "changed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_log_is_timed_one_line_each_and_rolls_over() {

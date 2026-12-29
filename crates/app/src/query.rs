@@ -3,6 +3,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use dbms_core::edit;
+use dbms_core::transfer::{Format, InsertTarget, TextOptions, export, plain};
+use dbms_core::{
+    Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Scope, Session, Table,
+    Value, sql,
+};
+use dbms_drivers::Connection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::Diagnostic;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
@@ -13,13 +20,6 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::*;
-use sqv_core::edit;
-use sqv_core::transfer::{Format, InsertTarget, TextOptions, export, plain};
-use sqv_core::{
-    Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Scope, Session, Table,
-    Value, sql,
-};
-use sqv_drivers::Connection;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::complete::Completions;
@@ -1123,7 +1123,7 @@ pub async fn read_rows(
     session: Arc<Tx>,
     sql: String,
     limit: usize,
-) -> sqv_core::Result<Vec<Row>> {
+) -> dbms_core::Result<Vec<Row>> {
     let mut held = session.session.lock().await;
     if held.is_none() {
         *held = Some(connection.driver.session().await?);

@@ -5,7 +5,7 @@ use std::io::{Error, Result};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sqv_core::Dialect;
+use dbms_core::Dialect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {

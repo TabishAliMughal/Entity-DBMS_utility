@@ -1,6 +1,6 @@
 //! The schemas of a server, so that the browser can read them one at a time.
 
-use sqv_core::{Dialect, Driver, Result, Value};
+use dbms_core::{Dialect, Driver, Result, Value};
 
 /// Every schema and the session's current one. Empty for engines that are read in one go.
 pub async fn schemas(driver: &dyn Driver) -> Result<(Vec<String>, Option<String>)> {

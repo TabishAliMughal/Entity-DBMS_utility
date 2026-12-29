@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqv_core::*;
+use dbms_core::*;
 use tokio::sync::mpsc;
 
 /// A statement runner. A clone that carries server-side state (a stream or session id) is a session.
@@ -146,7 +146,7 @@ pub(crate) fn map_err(error: reqwest::Error) -> DbError {
 
 /// `timeout` limits connecting only; a statement may run for long.
 pub(crate) fn client(timeout: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder().connect_timeout(timeout).user_agent("EntitySQLViewer")
+    reqwest::Client::builder().connect_timeout(timeout).user_agent("EntityDBMS")
 }
 
 pub(crate) fn build(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {

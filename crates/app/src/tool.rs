@@ -4,14 +4,14 @@
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
 
+use dbms_core::transfer::plain;
+use dbms_core::{Catalog, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Result, Table};
+use dbms_drivers::Connection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::*;
-use sqv_core::transfer::plain;
-use sqv_core::{Catalog, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Result, Table};
-use sqv_drivers::Connection;
 
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid};
 use crate::{icon, rt};

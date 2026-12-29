@@ -4,7 +4,7 @@
 use std::future::poll_fn;
 
 use async_trait::async_trait;
-use sqv_core::{Admin, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Result, StatKind};
+use dbms_core::{Admin, DataSet, DbError, Dialect, Driver, Engine, QueryOpts, Result, StatKind};
 
 const MYSQL_SYSTEM: &str = "('mysql','sys','performance_schema','information_schema','metrics_schema')";
 const CLICKHOUSE_SYSTEM: &str = "('system','information_schema','INFORMATION_SCHEMA')";
@@ -398,7 +398,7 @@ pub async fn stats(driver: &dyn Driver, kind: StatKind) -> Result<DataSet> {
         && matches!(kind, StatKind::IndexUsage | StatKind::TopQueries)
     {
         let on = fetch(driver, "SELECT @@performance_schema").await?;
-        if on.rows.first().and_then(|r| r.first()).is_some_and(|v| matches!(v, sqv_core::Value::Int(0))) {
+        if on.rows.first().and_then(|r| r.first()).is_some_and(|v| matches!(v, dbms_core::Value::Int(0))) {
             return Err(DbError::PrerequisiteMissing(hint.into()));
         }
     }

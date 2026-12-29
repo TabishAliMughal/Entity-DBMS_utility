@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqv_core::{Catalog, ObjectKind, ObjectRef, Table};
+use dbms_core::{Catalog, ObjectKind, ObjectRef, Table};
 
 /// What a tree row stands for.
 #[derive(Clone, Debug)]
@@ -273,7 +273,7 @@ pub fn describe(table: &Table) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod tests {
-    use sqv_core::{Column, Schema, View};
+    use dbms_core::{Column, Schema, View};
 
     use super::*;
 

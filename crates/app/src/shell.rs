@@ -5,6 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dbms_core::actions::{Action, Object};
+use dbms_core::transfer::{InsertTarget, TextOptions, export};
+use dbms_core::{
+    Catalog, ConnectionProfile, Dialect, Engine, ObjectKind, ObjectRef, QueryOpts, Schema, Scope, Table, Target,
+};
+use dbms_drivers::store::{self, Store};
+use dbms_drivers::{Connection, Secrets, schemas, update};
+use dbms_drivers_extra::{connect, set_oracle_client_dir};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -19,14 +27,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sqv_core::actions::{Action, Object};
-use sqv_core::transfer::{InsertTarget, TextOptions, export};
-use sqv_core::{
-    Catalog, ConnectionProfile, Dialect, Engine, ObjectKind, ObjectRef, QueryOpts, Schema, Scope, Table, Target,
-};
-use sqv_drivers::store::{self, Store};
-use sqv_drivers::{Connection, Secrets, schemas, update};
-use sqv_drivers_extra::{connect, set_oracle_client_dir};
 
 use crate::admin_tab::AdminTab;
 use crate::badge::badge;
@@ -871,13 +871,13 @@ impl Shell {
                 Some(current) => (databases.0, current),
                 None => databases,
             };
-            Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases, file_bytes))
+            Ok::<_, dbms_core::DbError>((connection, info, catalog, unloaded, databases, file_bytes))
         };
         // A server that stops answering part way must not leave the connection "connecting" for ever.
         let task = rt().spawn(async move {
             let started = std::time::Instant::now();
             let done = tokio::time::timeout(OPEN_TIMEOUT, work).await.unwrap_or_else(|_| {
-                Err(sqv_core::DbError::Timeout(format!("not loaded within {} s", OPEN_TIMEOUT.as_secs())))
+                Err(dbms_core::DbError::Timeout(format!("not loaded within {} s", OPEN_TIMEOUT.as_secs())))
             });
             if started.elapsed() > Duration::from_secs(5) {
                 data::log(&format!("opening {shown} took {} s", started.elapsed().as_secs()));
@@ -951,7 +951,7 @@ impl Shell {
                 for slot in open {
                     tx::end(slot, choice == 0).await?;
                 }
-                Ok::<_, sqv_core::DbError>(())
+                Ok::<_, dbms_core::DbError>(())
             });
             let done = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1008,7 +1008,7 @@ impl Shell {
                 merge(&mut catalog, driver.catalog(&scope).await?);
             }
             let unloaded = names.into_iter().filter(|n| !loaded.contains(n)).collect();
-            Ok::<_, sqv_core::DbError>((catalog, unloaded))
+            Ok::<_, dbms_core::DbError>((catalog, unloaded))
         });
         cx.spawn(async move |this, cx| {
             let done = task.await;
@@ -2681,7 +2681,7 @@ impl Shell {
             .child(
                 v_flex()
                     .gap_4()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Entity SQL Viewer"))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Entity DBMS"))
                     .child(section("Connections"))
                     .child(cards)
                     .when(connected, |home| home.child(section("Databases")).child(databases))

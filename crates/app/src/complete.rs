@@ -3,12 +3,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use dbms_core::{Catalog, Column, Dialect};
 use gpui_kit::component::input::{CompletionProvider, Rope, RopeExt as _};
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, TextEdit,
 };
-use sqv_core::{Catalog, Column, Dialect};
 
 /// Longest list offered.
 const MAX: usize = 100;
@@ -142,7 +142,7 @@ pub fn suggest(text: &str, offset: usize, catalog: &Catalog, dialect: Dialect) -
             out.push(Suggestion { label: name.to_owned(), insert, detail: detail.to_owned(), kind });
         }
     };
-    let tables = |add: &mut dyn FnMut(&str, &str, Kind), schema: &sqv_core::Schema| {
+    let tables = |add: &mut dyn FnMut(&str, &str, Kind), schema: &dbms_core::Schema| {
         for table in &schema.tables {
             add(&table.name, &format!("table in {}", schema.name), Kind::Table);
         }
@@ -237,7 +237,7 @@ impl Completions {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::{Catalog, Column, Dialect, Schema, Table};
+    use dbms_core::{Catalog, Column, Dialect, Schema, Table};
 
     use super::{Kind, suggest};
 

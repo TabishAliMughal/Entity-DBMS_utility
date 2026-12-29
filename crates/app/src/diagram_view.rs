@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use dbms_core::diagram::{Card, HEADER, Join, JoinKind, Notation, ROW, Scene};
+use dbms_core::{Catalog, Schema, Scope, Table};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::diagram::{Card, HEADER, Join, JoinKind, Notation, ROW, Scene};
-use sqv_core::{Catalog, Schema, Scope, Table};
 
 use crate::query::home;
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
@@ -260,7 +260,7 @@ impl DiagramView {
                         "pdf" => scene.pdf(notation)?,
                         _ => scene.svg(notation, dark).into_bytes(),
                     };
-                    std::fs::write(file, bytes).map_err(|e| sqv_core::DbError::Other(e.to_string()))
+                    std::fs::write(file, bytes).map_err(|e| dbms_core::DbError::Other(e.to_string()))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

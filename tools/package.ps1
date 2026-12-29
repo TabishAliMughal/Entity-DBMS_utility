@@ -14,14 +14,14 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path 
 $OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
 foreach ($a in $Arch) {
     $triple = @{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }[$a]
-    cargo build --release --locked -p sqv-app --target $triple --manifest-path (Join-Path $root 'Cargo.toml')
+    cargo build --release --locked -p dbms-app --target $triple --manifest-path (Join-Path $root 'Cargo.toml')
     if ($LASTEXITCODE) { throw "build failed for $a" }
     $built = Join-Path $target "$triple\release"
-    $exe = Join-Path $built 'entity-sql-viewer.exe'
+    $exe = Join-Path $built 'entity-dbms.exe'
     # Cargo's newer layout keeps binaries under the profile folder; fail early if it is elsewhere.
     if (-not (Test-Path $exe)) { throw "no exe at $exe" }
-    Compress-Archive -Force -Path $exe, (Join-Path $root 'LICENSE') -DestinationPath (Join-Path $OutDir "EntitySQLViewer-$Version-$a-portable.zip")
-    & $Iscc /Qp "/DArch=$a" "/DAppVersion=$Version" "/DSourceDir=$built" "/DOutDir=$OutDir" (Join-Path $root 'installer\EntitySQLViewer.iss')
+    Compress-Archive -Force -Path $exe, (Join-Path $root 'LICENSE') -DestinationPath (Join-Path $OutDir "EntityDBMS-$Version-$a-portable.zip")
+    & $Iscc /Qp "/DArch=$a" "/DAppVersion=$Version" "/DSourceDir=$built" "/DOutDir=$OutDir" (Join-Path $root 'installer\EntityDBMS.iss')
     if ($LASTEXITCODE) { throw "installer failed for $a" }
 }
 Get-ChildItem $OutDir -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |

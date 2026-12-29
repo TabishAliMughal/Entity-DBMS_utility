@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, drain, scratch, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::SqliteDriver;
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::SqliteDriver;
 
 const WAIT: Duration = Duration::from_secs(5);
 

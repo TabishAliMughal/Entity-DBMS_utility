@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dbms_core::*;
 use odbc_api::parameter::InputParameter;
 use odbc_api::{
     Connection, ConnectionOptions, Cursor, CursorRow, DataType, IntoParameter as _, ResultSetMetadata as _, environment,
 };
-use sqv_core::*;
 use tokio::sync::mpsc;
 
 /// Idle connections kept for reuse.
@@ -72,7 +72,7 @@ impl Inner {
 
     /// Drivers differ on a read-only mode, so only statements that start like a read pass.
     fn check_read_only(&self, sql: &str) -> Result<()> {
-        if self.read_only && !matches!(sqv_core::sql::first_word(sql).as_str(), "SELECT" | "WITH") {
+        if self.read_only && !matches!(dbms_core::sql::first_word(sql).as_str(), "SELECT" | "WITH") {
             return Err(DbError::Permission("this connection is read-only".into()));
         }
         Ok(())

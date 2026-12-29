@@ -9,7 +9,7 @@ use std::time::Duration;
 use ::oracle::sql_type::OracleType;
 use ::oracle::{Connection, ErrorKind, InitParams, SqlValue};
 use async_trait::async_trait;
-use sqv_core::*;
+use dbms_core::*;
 use tokio::sync::mpsc;
 
 const D: Dialect = Dialect::Oracle;
@@ -147,7 +147,7 @@ impl Inner {
     }
 
     fn check_read_only(&self, sql: &str) -> Result<()> {
-        let word = sqv_core::sql::first_word(sql);
+        let word = dbms_core::sql::first_word(sql);
         if self.options.read_only && !matches!(word.as_str(), "SELECT" | "WITH") {
             return Err(DbError::Permission("this connection is read-only".into()));
         }
@@ -177,7 +177,7 @@ impl Drop for Registered {
 /// A trailing `;` is an error for SQL and required by PL/SQL blocks.
 fn trimmed(sql: &str) -> &str {
     let sql = sql.trim();
-    let block = matches!(sqv_core::sql::first_word(sql).as_str(), "BEGIN" | "DECLARE") || {
+    let block = matches!(dbms_core::sql::first_word(sql).as_str(), "BEGIN" | "DECLARE") || {
         let head: Vec<String> = sql.split_whitespace().take(4).map(str::to_ascii_uppercase).collect();
         head.first().is_some_and(|w| w == "CREATE")
             && head.iter().any(|w| ["FUNCTION", "PROCEDURE", "TRIGGER", "PACKAGE"].contains(&w.as_str()))
@@ -684,7 +684,7 @@ impl Driver for OracleDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         self.with(move |conn| {
             fetch(conn, &format!("EXPLAIN PLAN SET STATEMENT_ID = 'sqv' FOR {sql}"))?;
             // `keep` rolls the plan rows back.
@@ -729,11 +729,11 @@ impl Driver for OracleDriver {
     }
 
     async fn stats(&self, kind: StatKind) -> Result<DataSet> {
-        sqv_drivers::admin::stats(self, kind).await
+        dbms_drivers::admin::stats(self, kind).await
     }
 
     async fn admin<'a>(&'a self) -> Result<Box<dyn Admin + 'a>> {
-        Ok(Box::new(sqv_drivers::admin::SqlAdmin(self)))
+        Ok(Box::new(dbms_drivers::admin::SqlAdmin(self)))
     }
 
     async fn cancel(&self, token: &CancelToken) -> Result<()> {

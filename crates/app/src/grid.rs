@@ -3,13 +3,13 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use dbms_core::transfer::{literal, plain};
+use dbms_core::{Dialect, ResultColumn, Row, Value};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::transfer::{literal, plain};
-use sqv_core::{Dialect, ResultColumn, Row, Value};
 
 /// Longest text a cell draws; the inspector shows the whole value.
 const CELL: usize = 200;
@@ -336,7 +336,7 @@ mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
     use std::sync::Arc;
 
-    use sqv_core::{Dialect, ResultColumn, Value};
+    use dbms_core::{Dialect, ResultColumn, Value};
 
     use super::{Data, Grid};
 

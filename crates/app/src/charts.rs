@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dbms_core::diagram::svg_png;
+use dbms_core::transfer::{Format, TextOptions, export, plain};
+use dbms_core::{DataSet, DbError, QueryResult, StatKind, Value};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::diagram::svg_png;
-use sqv_core::transfer::{Format, TextOptions, export, plain};
-use sqv_core::{DataSet, DbError, QueryResult, StatKind, Value};
 
 use crate::query::home;
 use crate::tool::{self, Ctx, ToolEvent, button};
@@ -456,7 +456,7 @@ mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
     use std::collections::VecDeque;
 
-    use sqv_core::{DataSet, ResultColumn, Value};
+    use dbms_core::{DataSet, ResultColumn, Value};
 
     use super::{bars, numeric, rates, svg};
 

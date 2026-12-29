@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
+use dbms_core::{ConnectionProfile, DbError, Result};
 use serde::{Deserialize, Serialize};
-use sqv_core::{ConnectionProfile, DbError, Result};
 
 use crate::Secrets;
 
+// The name the app had before it was Entity DBMS: passwords saved then stay readable.
 const SERVICE: &str = "EntitySQLViewer";
 const RECENT: usize = 20;
 

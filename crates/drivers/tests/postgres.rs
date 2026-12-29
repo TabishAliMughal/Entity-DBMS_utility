@@ -6,10 +6,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, drain, table};
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::PostgresDriver;
 use sqlx::postgres::PgConnectOptions;
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::PostgresDriver;
 
 async fn open() -> Option<PostgresDriver> {
     let Ok(url) = std::env::var("SQV_PG_URL") else {
@@ -23,7 +23,7 @@ async fn open() -> Option<PostgresDriver> {
 #[tokio::test]
 async fn the_server_lists_its_databases() {
     let Some(db) = open().await else { return };
-    let (names, current) = sqv_drivers::schemas::databases(&db).await.unwrap();
+    let (names, current) = dbms_drivers::schemas::databases(&db).await.unwrap();
     assert!(names.contains(&(current, true)));
 }
 

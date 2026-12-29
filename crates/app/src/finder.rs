@@ -1,11 +1,11 @@
 //! Searching the data of every table, and comparing the tables of two schemas.
 
+use dbms_core::edit::{schema_diff, search};
+use dbms_core::{DataSet, Scope, Table};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
-use sqv_core::edit::{schema_diff, search};
-use sqv_core::{DataSet, Scope, Table};
 
 use crate::tool::{self, Ctx, ToolEvent, button, fetch};
 
@@ -151,7 +151,7 @@ pub struct Compare {
 
 impl EventEmitter<ToolEvent> for Compare {}
 
-async fn tables(side: &Side) -> sqv_core::Result<Vec<Table>> {
+async fn tables(side: &Side) -> dbms_core::Result<Vec<Table>> {
     let scope = Scope { database: None, schema: (!side.schema.is_empty()).then(|| side.schema.clone()) };
     let catalog = side.ctx.driver().catalog(&scope).await?;
     Ok(catalog

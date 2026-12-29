@@ -3,16 +3,16 @@
 
 use std::path::PathBuf;
 
+use dbms_core::Driver;
+use dbms_core::transfer::plain;
+use dbms_core::{DataSet, Dialect, Engine, Result, StatKind};
+use dbms_drivers::admin::{UserAction, maintenance, user_sql};
+use dbms_drivers::service::{self, Action, Service, State};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Editor, EditorState, Input};
 use gpui_kit::component::table::TableEvent;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
-use sqv_core::Driver;
-use sqv_core::transfer::plain;
-use sqv_core::{DataSet, Dialect, Engine, Result, StatKind};
-use sqv_drivers::admin::{UserAction, maintenance, user_sql};
-use sqv_drivers::service::{self, Action, Service, State};
 
 use crate::tool::{self, Ctx, ToolEvent, button, fetch};
 use crate::{config_file, data, rt};
@@ -70,9 +70,9 @@ async fn variables(driver: &dyn Driver) -> Result<DataSet> {
             let rows = one.columns.iter().zip(one.rows.into_iter().next().unwrap_or_default());
             Ok(DataSet {
                 columns: ["pragma", "value"]
-                    .map(|n| sqv_core::ResultColumn { name: n.into(), data_type: "text".into() })
+                    .map(|n| dbms_core::ResultColumn { name: n.into(), data_type: "text".into() })
                     .into(),
-                rows: rows.map(|(c, v)| vec![sqv_core::Value::Text(c.name.clone()), v]).collect(),
+                rows: rows.map(|(c, v)| vec![dbms_core::Value::Text(c.name.clone()), v]).collect(),
             })
         }
         Dialect::DuckDb => fetch(driver, "SELECT name, value, description FROM duckdb_settings() ORDER BY name").await,
@@ -347,7 +347,7 @@ impl AdminTab {
         let needs_target = matches!(action, UserAction::Read | UserAction::Full | UserAction::Revoke);
         if user.is_empty() || (needs_password && password.is_empty()) || (needs_target && target.is_empty()) {
             self.report(
-                Err(sqv_core::DbError::Other("Fill in the name, and the password or schema it needs.".into())),
+                Err(dbms_core::DbError::Other("Fill in the name, and the password or schema it needs.".into())),
                 "",
             );
         } else {
@@ -644,7 +644,7 @@ impl Render for AdminTab {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::Engine;
+    use dbms_core::Engine;
 
     use super::{UserAction, user_sql, variable_sql};
 

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use dbms_core::{DbError, Result, SshTunnel};
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use sqv_core::{DbError, Result, SshTunnel};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 

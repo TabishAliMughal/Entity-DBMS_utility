@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use dbms_core::{ConnectionProfile, DbError, Dialect, Driver, Engine, HostTarget, Result, Target, TlsMode};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqv_core::{ConnectionProfile, DbError, Dialect, Driver, Engine, HostTarget, Result, Target, TlsMode};
 
 use tiberius::{AuthMethod, Config, EncryptionLevel};
 

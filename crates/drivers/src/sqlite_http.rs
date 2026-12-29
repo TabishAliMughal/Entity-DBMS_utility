@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use dbms_core::*;
 use serde_json::{Value as Json, json};
-use sqv_core::*;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::common::{opt, text};
@@ -76,7 +76,7 @@ fn hrana_argument(value: &Value) -> Json {
         Value::Int(v) => json!({ "type": "integer", "value": v.to_string() }),
         Value::Float(v) if v.is_finite() => json!({ "type": "float", "value": v }),
         Value::Bytes(v) => json!({ "type": "blob", "base64": STANDARD_NO_PAD.encode(v) }),
-        other => json!({ "type": "text", "value": sqv_core::transfer::plain(other) }),
+        other => json!({ "type": "text", "value": dbms_core::transfer::plain(other) }),
     }
 }
 
@@ -86,7 +86,7 @@ fn d1_argument(value: &Value) -> Result<Json> {
         Value::Null => Ok(Json::Null),
         Value::Bool(v) => Ok(json!(u8::from(*v).to_string())),
         Value::Bytes(_) => Err(DbError::Unsupported("binding binary values on D1".into())),
-        other => Ok(json!(sqv_core::transfer::plain(other))),
+        other => Ok(json!(dbms_core::transfer::plain(other))),
     }
 }
 
@@ -241,7 +241,7 @@ impl SqliteHttpDriver {
 
     /// Neither service has a read-only mode, so only statements that start like a read pass.
     fn check_read_only(&self, sql: &str) -> Result<()> {
-        let word = sqv_core::sql::first_word(sql);
+        let word = dbms_core::sql::first_word(sql);
         // A PRAGMA with `=` sets a value.
         let reads =
             matches!(word.as_str(), "SELECT" | "EXPLAIN" | "VALUES") || (word == "PRAGMA" && !sql.contains('='));
@@ -373,7 +373,7 @@ impl Driver for SqliteHttpDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(Dialect::Sqlite, sql)?;
+        let sql = dbms_core::sql::single(Dialect::Sqlite, sql)?;
         Ok(plan_tree(&self.fetch(&format!("EXPLAIN QUERY PLAN {sql}")).await?.rows))
     }
 

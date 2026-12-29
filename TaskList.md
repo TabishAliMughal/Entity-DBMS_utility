@@ -1,4 +1,4 @@
-# TaskList: Entity SQL Viewer
+# TaskList: Entity DBMS
 
 Status: [x] done, [ ] pending. This is the only task record (never put tasks or changelogs in README.md). One release: tasks are grouped by functional area in build order, with no phases.
 
@@ -137,3 +137,4 @@ Status: [x] done, [ ] pending. This is the only task record (never put tasks or 
 114. [ ] (root 211, after 55-62; docs/ideas/sqlviewer-feature-gap.md in the root repo) G50 Advanced editor keys (L). Done when: multi-cursor, folding, Vim mode, or the widget limit is reported.
 115. [ ] (root 211, after 55-62; docs/ideas/sqlviewer-feature-gap.md in the root repo) G49 App lock (S). Done when: optional Windows Hello or password at start.
 116. [ ] (root 216) About page; title-bar buttons and sidebar toggles clickable; app title shown; editable query results; database.schema.table in generated queries; connection and database lists per query tab; open/save in a File menu; release 26.12.29. **Done when:** each clicked through with a real mouse in the release build and published.
+117. [ ] (root 219) Rename to Entity DBMS: title, About, exe, crates, assets, CI, docs, data folder (old data copied once, saved passwords kept, installer upgrades the old install). Folder and GitHub repo are renamed separately. **Done when:** builds and tests pass, an upgrade keeps connections and passwords, published in 26.12.29.

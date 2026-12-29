@@ -8,12 +8,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::TryStreamExt as _;
-use sqv_core::{
+use dbms_core::{
     Admin, Batch, CancelToken, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
     ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Routine,
     Row, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl, sql,
 };
+use futures_util::TryStreamExt as _;
 use tiberius::{Client, ColumnData, Config, FromSql, QueryItem, ToSql, error::Error};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -218,7 +218,7 @@ async fn fetch_on(conn: &mut Conn, statement: &str) -> Result<Vec<Row>> {
 impl MsSqlDriver {
     /// `config` holds the address, login, database and encryption; `host` is the name the user gave.
     pub async fn connect(mut config: Config, host: &str, timeout: Duration) -> Result<Self> {
-        config.application_name("Entity SQL Viewer");
+        config.application_name("Entity DBMS");
         // The library gives up on any answer after 30 s, which ends long statements and slow
         // catalog reads; Cancel and the app's own connect limit cover that here.
         config.command_timeout(None);
@@ -391,7 +391,7 @@ impl Driver for MsSqlDriver {
         let from = "FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id";
         let mut tables: BTreeMap<(String, String), Table> = BTreeMap::new();
         let mut views: BTreeMap<(String, String), View> = BTreeMap::new();
-        let mut schemas: BTreeMap<String, sqv_core::Schema> = BTreeMap::new();
+        let mut schemas: BTreeMap<String, dbms_core::Schema> = BTreeMap::new();
 
         for r in self
             .fetch(&format!(
@@ -407,7 +407,7 @@ impl Driver for MsSqlDriver {
             let (schema, name) = (text(&r, 0), text(&r, 1));
             let entry = schemas
                 .entry(schema.clone())
-                .or_insert_with(|| sqv_core::Schema { name: schema.clone(), ..Default::default() });
+                .or_insert_with(|| dbms_core::Schema { name: schema.clone(), ..Default::default() });
             match text(&r, 2).as_str() {
                 "U" => {
                     let table = Table {
@@ -637,7 +637,7 @@ impl Driver for MsSqlDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         // Not released: with showplan on it would only describe the next caller's statements.
         let mut conn = self.conn().await?;
         fetch_on(&mut conn, "SET SHOWPLAN_XML ON").await?;

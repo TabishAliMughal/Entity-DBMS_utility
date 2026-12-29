@@ -1,13 +1,13 @@
 //! The table designer: a form over the engine-neutral `Table`, with the SQL it would run.
 
+use dbms_core::edit::table_diff;
+use dbms_core::{Column, FkAction, ForeignKey, Index, IndexColumn, SchemaChange, Scope, Table};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::*;
-use sqv_core::edit::table_diff;
-use sqv_core::{Column, FkAction, ForeignKey, Index, IndexColumn, SchemaChange, Scope, Table};
 
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
 
@@ -131,9 +131,9 @@ impl Designer {
             None => {
                 designer.watch_all(window, cx);
                 let id_type = match designer.ctx.dialect {
-                    sqv_core::Dialect::Sqlite => "INTEGER",
-                    sqv_core::Dialect::ClickHouse => "UInt64",
-                    sqv_core::Dialect::Oracle => "NUMBER(10)",
+                    dbms_core::Dialect::Sqlite => "INTEGER",
+                    dbms_core::Dialect::ClickHouse => "UInt64",
+                    dbms_core::Dialect::Oracle => "NUMBER(10)",
                     _ => "int",
                 };
                 let id = Column { name: "id".into(), data_type: id_type.into(), ..Default::default() };

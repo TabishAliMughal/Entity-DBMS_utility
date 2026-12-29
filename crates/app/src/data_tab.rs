@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use dbms_core::edit::{self, Cell, Statement};
+use dbms_core::transfer::plain;
+use dbms_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::edit::{self, Cell, Statement};
-use sqv_core::transfer::plain;
-use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 
 use crate::query::{Selected, home, read_rows};
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
@@ -180,7 +180,7 @@ impl DataTab {
 
     /// What Export writes: the rows as they are on screen.
     pub fn data(&self) -> crate::grid::Data {
-        let column = |name: &String| sqv_core::ResultColumn { name: name.clone(), data_type: String::new() };
+        let column = |name: &String| dbms_core::ResultColumn { name: name.clone(), data_type: String::new() };
         let row = |r: usize| (0..self.names.len()).map(|c| self.cell(r, c).unwrap_or(Value::Null)).collect();
         crate::grid::Data {
             columns: self.names.iter().map(column).collect(),
@@ -454,7 +454,7 @@ impl DataTab {
 
     /// The row as the grid's copy formats take it.
     fn one_row(&self, row: usize) -> crate::grid::Grid {
-        let column = |name: &String| sqv_core::ResultColumn { name: name.clone(), data_type: String::new() };
+        let column = |name: &String| dbms_core::ResultColumn { name: name.clone(), data_type: String::new() };
         let values = (0..self.names.len()).map(|c| self.cell(row, c).unwrap_or(Value::Null)).collect();
         let mut grid = crate::grid::Grid::default();
         let data = crate::grid::Data { columns: self.names.iter().map(column).collect(), rows: vec![values] };
@@ -981,7 +981,7 @@ impl DataTab {
 }
 
 /// Reads in the open transaction when there is one.
-async fn read(connection: &sqv_drivers::Connection, open: Option<&tx::Tx>, sql: &str) -> sqv_core::Result<DataSet> {
+async fn read(connection: &dbms_drivers::Connection, open: Option<&tx::Tx>, sql: &str) -> dbms_core::Result<DataSet> {
     match open {
         Some(open) => tx::fetch(open, sql).await,
         None => tool::fetch(connection.driver.as_ref(), sql).await,
@@ -991,7 +991,7 @@ async fn read(connection: &sqv_drivers::Connection, open: Option<&tx::Tx>, sql: 
 /// Runs the statements in one transaction where a session can; else one by one. The error holds
 /// the failed statement, how many before it stayed, and why.
 async fn save(
-    driver: &dyn sqv_core::Driver,
+    driver: &dyn dbms_core::Driver,
     dialect: Dialect,
     statements: &[Statement],
 ) -> Result<(), (usize, usize, DbError)> {

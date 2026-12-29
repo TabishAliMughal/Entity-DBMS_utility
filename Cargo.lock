@@ -1756,6 +1756,89 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "dbms-app"
+version = "26.12.29"
+dependencies = [
+ "anyhow",
+ "dbms-core",
+ "dbms-drivers",
+ "dbms-drivers-extra",
+ "embed-resource",
+ "futures-util",
+ "gpui-kit",
+ "lsp-types",
+ "raw-window-handle",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sqlformat",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dbms-core"
+version = "26.12.29"
+dependencies = [
+ "async-trait",
+ "csv",
+ "futures-core",
+ "futures-util",
+ "miniz_oxide 0.9.1",
+ "percent-encoding",
+ "resvg",
+ "rust_xlsxwriter",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.23",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "url",
+]
+
+[[package]]
+name = "dbms-drivers"
+version = "26.12.29"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "chrono",
+ "dbms-core",
+ "futures-util",
+ "keyring",
+ "reqwest",
+ "roxmltree",
+ "russh",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "dbms-drivers-extra"
+version = "26.12.29"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "dbms-core",
+ "dbms-drivers",
+ "duckdb",
+ "futures-util",
+ "odbc-api",
+ "oracle",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "delegate"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8055,89 +8138,6 @@ dependencies = [
  "thiserror 2.0.23",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "sqv-app"
-version = "26.12.29"
-dependencies = [
- "anyhow",
- "embed-resource",
- "futures-util",
- "gpui-kit",
- "lsp-types",
- "raw-window-handle",
- "roxmltree",
- "serde",
- "serde_json",
- "sqlformat",
- "sqv-core",
- "sqv-drivers",
- "sqv-drivers-extra",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sqv-core"
-version = "26.12.29"
-dependencies = [
- "async-trait",
- "csv",
- "futures-core",
- "futures-util",
- "miniz_oxide 0.9.1",
- "percent-encoding",
- "resvg",
- "rust_xlsxwriter",
- "serde",
- "serde_json",
- "thiserror 2.0.23",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "url",
-]
-
-[[package]]
-name = "sqv-drivers"
-version = "26.12.29"
-dependencies = [
- "async-stream",
- "async-trait",
- "aws-lc-rs",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "keyring",
- "reqwest",
- "roxmltree",
- "russh",
- "rustls",
- "serde",
- "serde_json",
- "sqlx",
- "sqv-core",
- "tiberius",
- "tokio",
- "tokio-util",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "sqv-drivers-extra"
-version = "26.12.29"
-dependencies = [
- "async-stream",
- "async-trait",
- "duckdb",
- "futures-util",
- "odbc-api",
- "oracle",
- "serde_json",
- "sqv-core",
- "sqv-drivers",
- "tokio",
 ]
 
 [[package]]

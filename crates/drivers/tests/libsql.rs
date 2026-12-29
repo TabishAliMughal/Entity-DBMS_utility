@@ -6,9 +6,9 @@ mod common;
 use std::time::Duration;
 
 use common::{all, batches, count, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::SqliteHttpDriver;
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::SqliteHttpDriver;
 
 #[tokio::test]
 async fn server() {

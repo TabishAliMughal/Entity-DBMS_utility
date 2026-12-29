@@ -11,10 +11,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::badge::badge;
-use sqv_core::url::{ParsedUrl, parse_url};
-use sqv_core::{ConnectionProfile, DbError, Engine, HostTarget, HttpTarget, SshTunnel, Target, TlsMode};
-use sqv_drivers::{Secrets, store, trust_host_key};
-use sqv_drivers_extra::{DuckDbDriver, connect};
+use dbms_core::url::{ParsedUrl, parse_url};
+use dbms_core::{ConnectionProfile, DbError, Engine, HostTarget, HttpTarget, SshTunnel, Target, TlsMode};
+use dbms_drivers::{Secrets, store, trust_host_key};
+use dbms_drivers_extra::{DuckDbDriver, connect};
 
 use crate::{data, icon, rt};
 
@@ -166,8 +166,8 @@ impl ConnectionForm {
                     return p.engine;
                 }
                 match p.engine.dialect() {
-                    sqv_core::Dialect::MySql => Engine::MySql,
-                    sqv_core::Dialect::MsSql => Engine::SqlServer,
+                    dbms_core::Dialect::MySql => Engine::MySql,
+                    dbms_core::Dialect::MsSql => Engine::SqlServer,
                     _ => Engine::PostgreSql,
                 }
             }),

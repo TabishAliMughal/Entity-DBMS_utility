@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{all, drain};
-use sqv_core::*;
-use sqv_drivers::{SnowflakeAuth, SnowflakeDriver, SnowflakeOptions, SqliteHttpDriver};
+use dbms_core::*;
+use dbms_drivers::{SnowflakeAuth, SnowflakeDriver, SnowflakeOptions, SqliteHttpDriver};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

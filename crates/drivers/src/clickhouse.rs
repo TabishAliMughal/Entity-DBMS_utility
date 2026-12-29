@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use sqv_core::*;
+use dbms_core::*;
 use tokio::sync::mpsc;
 
 use crate::common::{number, opt, text};
@@ -190,7 +190,7 @@ impl ClickHouseDriver {
         }
         params.extend(self.params.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         // The written row count is only complete once the statement has ended.
-        if sqv_core::sql::first_word(sql) == "INSERT" {
+        if dbms_core::sql::first_word(sql) == "INSERT" {
             params.push(("wait_end_of_query", "1"));
         }
         let mut request = self.client.post(&*self.url).query(&params).body(sql.to_owned());
@@ -398,7 +398,7 @@ impl Driver for ClickHouseDriver {
                 Value::Null => "\\N".to_owned(),
                 Value::Bytes(_) => return Err(DbError::Unsupported("binding binary values in ClickHouse".into())),
                 // The server reads a parameter as one field of tab separated input.
-                other => sqv_core::transfer::plain(other)
+                other => dbms_core::transfer::plain(other)
                     .unwrap_or_default()
                     .replace('\\', "\\\\")
                     .replace('\t', "\\t")
@@ -419,7 +419,7 @@ impl Driver for ClickHouseDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         let rows = self.rows(&format!("EXPLAIN json = 1, indexes = 1 {sql}")).await?;
         explain::node_type_json(&rows.iter().map(|r| text(r, 0)).collect::<String>())
     }

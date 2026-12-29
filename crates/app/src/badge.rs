@@ -2,11 +2,11 @@
 //! logos, whose trademark terms do not clearly allow showing them here; the full name is in the
 //! tooltip.
 
+use dbms_core::Engine;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::Engine;
 
 /// Letters and background. Every background keeps white text readable.
 fn mark(engine: Engine) -> (&'static str, u32) {
@@ -66,7 +66,7 @@ pub fn badge(id: impl Into<ElementId>, engine: Engine, active: bool, contrast: b
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::Engine;
+    use dbms_core::Engine;
 
     #[test]
     fn every_engine_has_two_letters() {

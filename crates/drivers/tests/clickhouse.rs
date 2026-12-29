@@ -6,9 +6,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::{ClickHouseDriver, ClickHouseOptions};
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::{ClickHouseDriver, ClickHouseOptions};
 
 const D: Dialect = Dialect::ClickHouse;
 

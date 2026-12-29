@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use dbms_core::{DataSet, DbError, Row, Value};
 use sqlx::Database;
 use sqlx::error::DatabaseError;
 use sqlx::pool::PoolConnection;
-use sqv_core::{DataSet, DbError, Row, Value};
 
 pub(crate) fn map_err(error: sqlx::Error) -> DbError {
     use sqlx::Error as E;
@@ -169,7 +169,7 @@ macro_rules! row_stream {
         let stream = async_stream::try_stream! {
             if cancel.is_cancelled() {
                 lease.finish();
-                Err(sqv_core::DbError::Cancelled)?;
+                Err(dbms_core::DbError::Cancelled)?;
             }
             {
                 let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch(&mut *lease.conn);
@@ -181,7 +181,7 @@ macro_rules! row_stream {
                     chunk.push($decode(&row)?);
                     if chunk.len() >= size {
                         if cancel.is_cancelled() {
-                            Err(sqv_core::DbError::Cancelled)?;
+                            Err(dbms_core::DbError::Cancelled)?;
                         }
                         yield std::mem::replace(&mut chunk, Vec::with_capacity(size.min(1000)));
                     }
@@ -193,10 +193,10 @@ macro_rules! row_stream {
             lease.finish();
             // Some servers end a killed query as if it had finished.
             if cancel.is_cancelled() {
-                Err(sqv_core::DbError::Cancelled)?;
+                Err(dbms_core::DbError::Cancelled)?;
             }
         };
-        Box::pin(stream) as sqv_core::RowStream
+        Box::pin(stream) as dbms_core::RowStream
     }};
 }
 pub(crate) use row_stream;
@@ -204,9 +204,9 @@ pub(crate) use row_stream;
 /// The body of `Session::query`: like `row_stream!`, but on a connection the caller keeps.
 macro_rules! session_query {
     ($conn:expr, $sql:expr, $opts:expr, $out:expr, $columns:path, $decode:path) => {{
+        use dbms_core::{Batch, DbError};
         use futures_util::TryStreamExt as _;
         use sqlx::{Either, Executor as _, Row as _, SqlSafeStr as _, Statement as _};
-        use sqv_core::{Batch, DbError};
 
         let size = $opts.chunk_rows.max(1);
         let cancel = &$opts.cancel;

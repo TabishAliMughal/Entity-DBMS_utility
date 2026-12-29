@@ -1,12 +1,12 @@
 //! The dialog for a change picked in the object tree: the statement is shown before it runs.
 
+use dbms_core::Dialect;
+use dbms_core::actions::{self, Action, Object};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use sqv_core::Dialect;
-use sqv_core::actions::{self, Action, Object};
 
 use crate::tool::{self, Ctx};
 

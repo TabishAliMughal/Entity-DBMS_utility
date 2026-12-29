@@ -6,14 +6,14 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::pool::PoolConnection;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{AssertSqlSafe, Column as _, Executor, Row as _, SqlSafeStr, Sqlite, Statement, TypeInfo, ValueRef};
-use sqv_core::{
+use dbms_core::{
     Admin, Batch, CancelToken, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult, FkAction,
     ForeignKey, Index, IndexColumn, ObjectRef, Plan, QueryOpts, QueryResult, Result, ResultColumn, Row, Schema, Scope,
     ServerInfo, Session, StatKind, Table, Value, View,
 };
+use sqlx::pool::PoolConnection;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::{AssertSqlSafe, Column as _, Executor, Row as _, SqlSafeStr, Sqlite, Statement, TypeInfo, ValueRef};
 use tokio::sync::mpsc;
 
 use crate::common::{self, Lease, flag, map_err, number, opt, row_stream, session_query, text};
@@ -552,7 +552,7 @@ impl Driver for SqliteDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         let set = self.fetch(&format!("EXPLAIN QUERY PLAN {sql}")).await?;
         Ok(plan_tree(&set.rows))
     }

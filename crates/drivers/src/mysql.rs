@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dbms_core::{
+    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
+    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
+    ResultColumn, Routine, Row, Schema, Scope, ServerInfo, Session, StatKind, Table, Value, View,
+};
 use sqlx::mysql::{MySqlColumn, MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::pool::PoolConnection;
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, MySql, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
-};
-use sqv_core::{
-    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
-    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
-    ResultColumn, Routine, Row, Schema, Scope, ServerInfo, Session, StatKind, Table, Value, View,
 };
 use tokio::sync::mpsc;
 
@@ -467,7 +467,7 @@ impl Driver for MySqlDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         if self.engine == Engine::TiDb {
             let rows = self.rows(&format!("EXPLAIN {sql}")).await?;
             let rows: Vec<Vec<String>> = rows.iter().map(|r| (0..r.len()).map(|i| text(r, i)).collect()).collect();

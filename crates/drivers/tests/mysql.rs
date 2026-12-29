@@ -6,10 +6,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, drain, table};
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::MySqlDriver;
 use sqlx::mysql::MySqlConnectOptions;
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::MySqlDriver;
 
 #[tokio::test]
 async fn server() {
@@ -130,7 +130,7 @@ async fn load_fixture() {
         "DROP DATABASE IF EXISTS sqv_sample; CREATE DATABASE sqv_sample; USE sqv_sample;\n{}",
         include_str!("../../../tests/fixtures/sample.mysql.sql")
     );
-    let report = sqv_core::transfer::restore(&db, &script, true, |_, _| {}).await.unwrap();
+    let report = dbms_core::transfer::restore(&db, &script, true, |_, _| {}).await.unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 

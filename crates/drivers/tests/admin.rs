@@ -8,11 +8,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use common::{batches, drain};
+use dbms_core::*;
+use dbms_drivers::admin::maintenance;
+use dbms_drivers::{ClickHouseDriver, ClickHouseOptions, Connection, MySqlDriver, PostgresDriver, Secrets, connect};
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
-use sqv_core::*;
-use sqv_drivers::admin::maintenance;
-use sqv_drivers::{ClickHouseDriver, ClickHouseOptions, Connection, MySqlDriver, PostgresDriver, Secrets, connect};
 
 const WAIT: Duration = Duration::from_secs(60);
 

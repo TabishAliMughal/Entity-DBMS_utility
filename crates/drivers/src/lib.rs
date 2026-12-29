@@ -1,4 +1,4 @@
-//! Database drivers. One module per engine family; all implement `sqv_core::Driver`.
+//! Database drivers. One module per engine family; all implement `dbms_core::Driver`.
 
 pub mod admin;
 mod clickhouse;

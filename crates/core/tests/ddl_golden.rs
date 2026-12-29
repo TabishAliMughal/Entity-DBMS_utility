@@ -1,7 +1,7 @@
 //! One change script per dialect, compared with `tests/golden/<dialect>.sql`.
 //! Run with `SQV_BLESS=1` to rewrite the files, then review the diff.
 
-use sqv_core::{ddl, *};
+use dbms_core::{ddl, *};
 
 fn column(name: &str, data_type: &str, nullable: bool) -> Column {
     Column { name: name.into(), data_type: data_type.into(), nullable, ..Default::default() }

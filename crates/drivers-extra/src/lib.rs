@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use sqv_core::{ConnectionProfile, Driver, Engine, Result, Target};
-use sqv_drivers::{Connection, Secrets};
+use dbms_core::{ConnectionProfile, Driver, Engine, Result, Target};
+use dbms_drivers::{Connection, Secrets};
 
 #[cfg(feature = "duckdb")]
 mod duckdb;
@@ -20,7 +20,7 @@ pub use self::odbc::OdbcDriver;
 #[cfg(feature = "oracle")]
 pub use self::oracle::{OracleDriver, OracleOptions, set_oracle_client_dir};
 
-/// Connects any profile: the engines of this crate here, everything else in `sqv_drivers`.
+/// Connects any profile: the engines of this crate here, everything else in `dbms_drivers`.
 pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts: &Path) -> Result<Connection> {
     let timeout = Duration::from_secs(profile.timeout_secs.max(1).into());
     let driver: Box<dyn Driver> = match (profile.engine, &profile.target) {
@@ -35,7 +35,7 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
         #[cfg(feature = "oracle")]
         (Engine::Oracle, Target::Host(host)) => {
             if host.ssh.is_some() || host.ca_file.is_some() || host.client_cert_file.is_some() {
-                return Err(sqv_core::DbError::Unsupported(
+                return Err(dbms_core::DbError::Unsupported(
                     "SSH tunnels and certificate files for Oracle; configure TLS in the Oracle client".into(),
                 ));
             }
@@ -45,12 +45,12 @@ pub async fn connect(profile: &ConnectionProfile, secrets: &Secrets, known_hosts
                 user: host.user.clone(),
                 password: secrets.password.clone().unwrap_or_default(),
                 service: host.database.clone().unwrap_or_default(),
-                tls: !matches!(host.tls, sqv_core::TlsMode::Disable | sqv_core::TlsMode::Prefer),
+                tls: !matches!(host.tls, dbms_core::TlsMode::Disable | dbms_core::TlsMode::Prefer),
                 read_only: profile.read_only,
             };
             Box::new(OracleDriver::connect(options, timeout).await?)
         }
-        _ => return sqv_drivers::connect(profile, secrets, known_hosts).await,
+        _ => return dbms_drivers::connect(profile, secrets, known_hosts).await,
     };
     Ok(driver.into())
 }

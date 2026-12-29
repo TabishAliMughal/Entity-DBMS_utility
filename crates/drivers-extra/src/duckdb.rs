@@ -10,7 +10,7 @@ use ::duckdb::arrow::datatypes::{self as arrow, DataType};
 use ::duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use ::duckdb::{AccessMode, Config, Connection, InterruptHandle};
 use async_trait::async_trait;
-use sqv_core::*;
+use dbms_core::*;
 use tokio::sync::mpsc;
 
 const D: Dialect = Dialect::DuckDb;
@@ -127,7 +127,7 @@ fn writes(sql: &str) -> bool {
         "EXPORT",
         "IMPORT",
     ];
-    words.contains(&sqv_core::sql::first_word(sql).as_str()) && !sql.to_ascii_lowercase().contains("returning")
+    words.contains(&dbms_core::sql::first_word(sql).as_str()) && !sql.to_ascii_lowercase().contains("returning")
 }
 
 /// Runs `sql` and hands its result to `emit` in order; `emit` returns false when nobody listens.
@@ -618,7 +618,7 @@ impl Driver for DuckDbDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         let sql = format!("EXPLAIN (FORMAT JSON) {sql}");
         let set = self.with(move |conn| fetch(conn, &sql)).await?;
         let json = set.rows.first().and_then(|r| opt(r, 1)).unwrap_or_default();

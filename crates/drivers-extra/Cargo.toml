@@ -1,5 +1,5 @@
 [package]
-name = "sqv-drivers-extra"
+name = "dbms-drivers-extra"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,8 @@ duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "json"], opt
 odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80"], optional = true }
 oracle = { version = "0.6", optional = true }
 serde_json = "1.0.157"
-sqv-core = { version = "26.12.24", path = "../core" }
-sqv-drivers = { version = "26.12.24", path = "../drivers" }
+dbms-core = { version = "26.12.24", path = "../core" }
+dbms-drivers = { version = "26.12.24", path = "../drivers" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [features]

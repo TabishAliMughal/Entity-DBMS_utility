@@ -7,9 +7,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, drain, scratch, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers_extra::DuckDbDriver;
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers_extra::DuckDbDriver;
 
 async fn open(path: &Path) -> DuckDbDriver {
     DuckDbDriver::open(path, false, true).await.unwrap()

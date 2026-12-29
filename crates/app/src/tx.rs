@@ -6,11 +6,11 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use dbms_core::{Batch, DataSet, DbError, Dialect, QueryOpts, Result, Session, edit};
+use dbms_drivers::Connection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::*;
-use sqv_core::{Batch, DataSet, DbError, Dialect, QueryOpts, Result, Session, edit};
-use sqv_drivers::Connection;
 
 /// One database session and whether a transaction is open on it.
 #[derive(Default)]

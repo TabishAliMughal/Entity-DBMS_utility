@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use sqv_core::{ConnectionProfile, Engine, HostTarget, SshTunnel, Target, TlsMode};
+use dbms_core::{ConnectionProfile, Engine, HostTarget, SshTunnel, Target, TlsMode};
 
 /// Where Workbench keeps its connections.
 pub fn file() -> PathBuf {
@@ -74,7 +74,7 @@ pub fn parse(xml: &str) -> Result<Vec<ConnectionProfile>, String> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::{Target, TlsMode};
+    use dbms_core::{Target, TlsMode};
 
     use super::parse;
 

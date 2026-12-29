@@ -3,9 +3,9 @@
 
 mod common;
 
-use sqv_core::diagram::{Notation, Scene};
-use sqv_core::*;
-use sqv_drivers::SqliteDriver;
+use dbms_core::diagram::{Notation, Scene};
+use dbms_core::*;
+use dbms_drivers::SqliteDriver;
 
 #[tokio::test]
 async fn every_foreign_key_of_the_sample_is_a_relation() {

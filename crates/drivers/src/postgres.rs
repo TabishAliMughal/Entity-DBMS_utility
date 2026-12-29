@@ -4,15 +4,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dbms_core::{
+    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
+    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
+    ResultColumn, Routine, Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
+};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgColumn, PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Executor, Postgres, Row as _, SqlSafeStr, Statement, TypeInfo, ValueRef,
-};
-use sqv_core::{
-    Admin, Batch, CancelToken, Capabilities, Catalog, Column, DataSet, DbError, Dialect, Driver, Engine, ExecResult,
-    FkAction, ForeignKey, Index, IndexColumn, ObjectKind, ObjectRef, Plan, QueryOpts, QueryResult, Result,
-    ResultColumn, Routine, Row, Schema, SchemaChange, Scope, ServerInfo, Session, StatKind, Table, Value, View, ddl,
 };
 use tokio::sync::mpsc;
 
@@ -32,7 +32,7 @@ pub struct PostgresDriver {
 impl PostgresDriver {
     pub async fn connect(options: PgConnectOptions, host: &str, timeout: Duration) -> Result<Self> {
         // Cached column descriptions would go stale after schema changes.
-        let options = options.statement_cache_capacity(0).application_name("Entity SQL Viewer");
+        let options = options.statement_cache_capacity(0).application_name("Entity DBMS");
         // One direct attempt first: the pool would retry and report only a timeout.
         let first = tokio::time::timeout(timeout, options.connect())
             .await
@@ -637,7 +637,7 @@ impl Driver for PostgresDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         // Both print a text tree and nothing else.
         let text_only = matches!(self.engine, Engine::CockroachDb | Engine::Redshift);
         let options = if text_only { "" } else { "(FORMAT JSON) " };

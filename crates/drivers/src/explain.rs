@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use dbms_core::{DbError, Plan, Result};
 use serde_json::Value as Json;
-use sqv_core::{DbError, Plan, Result};
 
 fn parse_json(text: &str) -> Result<Json> {
     serde_json::from_str(text).map_err(|e| DbError::Other(format!("cannot read the plan: {e}")))

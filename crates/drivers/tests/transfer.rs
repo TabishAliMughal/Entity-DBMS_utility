@@ -7,9 +7,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use common::{all, count, scratch, table};
-use sqv_core::transfer::{Format, ImportPlan, InsertTarget, TextOptions, dump, export, import, preview, restore};
-use sqv_core::*;
-use sqv_drivers::{MySqlDriver, PostgresDriver, SqliteDriver};
+use dbms_core::transfer::{Format, ImportPlan, InsertTarget, TextOptions, dump, export, import, preview, restore};
+use dbms_core::*;
+use dbms_drivers::{MySqlDriver, PostgresDriver, SqliteDriver};
 
 async fn memory() -> SqliteDriver {
     SqliteDriver::open(Path::new(":memory:"), false, false, Duration::from_secs(30)).await.unwrap()

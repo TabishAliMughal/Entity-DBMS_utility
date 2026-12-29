@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers_extra::{OracleDriver, OracleOptions, set_oracle_client_dir};
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers_extra::{OracleDriver, OracleOptions, set_oracle_client_dir};
 
 fn options() -> Option<OracleOptions> {
     let target = std::env::var("SQV_ORACLE").ok()?;
@@ -64,7 +64,7 @@ async fn server() {
     for set in [admin.privileges("SQV_SAMPLE").await, admin.variables().await] {
         assert!(matches!(set, Ok(_) | Err(DbError::PrerequisiteMissing(_))), "{set:?}");
     }
-    for (label, sql) in sqv_drivers::admin::maintenance(Engine::Oracle, Some("SQV_SAMPLE"), "DEPARTMENT") {
+    for (label, sql) in dbms_drivers::admin::maintenance(Engine::Oracle, Some("SQV_SAMPLE"), "DEPARTMENT") {
         db.execute(&sql).await.unwrap_or_else(|e| panic!("{label}: {e}"));
     }
 

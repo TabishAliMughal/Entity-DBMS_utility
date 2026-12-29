@@ -1,8 +1,8 @@
 //! The shape of a schema: table cards with their columns and indexes, and a treemap by size.
 
+use dbms_core::Table;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::*;
-use sqv_core::Table;
 
 use crate::tool::{self, Ctx, ToolEvent, button};
 

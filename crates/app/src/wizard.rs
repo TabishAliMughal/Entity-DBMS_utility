@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
+use dbms_core::transfer::{Format, ImportPlan, Preview, TextOptions, dump, import, preview, restore};
+use dbms_core::{DbError, Scope, Table};
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
-use sqv_core::transfer::{Format, ImportPlan, Preview, TextOptions, dump, import, preview, restore};
-use sqv_core::{DbError, Scope, Table};
 
 use crate::query::{format_of, home};
 use crate::rt;

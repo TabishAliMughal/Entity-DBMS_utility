@@ -3,8 +3,8 @@
 use std::future::poll_fn;
 use std::path::PathBuf;
 
-use sqv_core::*;
-use sqv_drivers::admin::{UserAction, user_sql};
+use dbms_core::*;
+use dbms_drivers::admin::{UserAction, user_sql};
 
 /// A scratch file; `SQV_TEST_DIR` chooses the folder.
 pub fn scratch(name: &str) -> PathBuf {
@@ -323,7 +323,7 @@ pub async fn grid_save(driver: &dyn Driver) {
 
 /// The object tree's create, rename, truncate and drop, run for real on a table of its own.
 pub async fn tree_actions(driver: &dyn Driver, schema: Option<&str>) {
-    use sqv_core::actions::{Action, Object, statement};
+    use dbms_core::actions::{Action, Object, statement};
     let d = driver.kind().dialect();
     let run = async |action, object, name: &str, new: &str| {
         let sql = statement(d, action, object, schema, name, new).unwrap();

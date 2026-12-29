@@ -43,13 +43,14 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 }
 
 /// The window title, the title bar's and About's.
-pub const NAME: &str = "Entity SQL Viewer";
+pub const NAME: &str = "Entity DBMS";
 
 pub fn icon(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
 fn main() {
+    data::migrate();
     // Held until the app ends.
     let Some(_lock) = instance::claim(&data::dir()) else {
         instance::raise(&data::dir());

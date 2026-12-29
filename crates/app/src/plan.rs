@@ -1,8 +1,8 @@
 //! The plan of a statement, as a tree of steps and as a table.
 
+use dbms_core::{Plan, ResultColumn, Value};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
-use sqv_core::{Plan, ResultColumn, Value};
 
 use crate::grid::Data;
 
@@ -112,7 +112,7 @@ pub fn tree(steps: &[Step], cx: &App) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI exports a `test` macro that would replace the built-in one.
-    use sqv_core::Plan;
+    use dbms_core::Plan;
 
     use super::steps;
 

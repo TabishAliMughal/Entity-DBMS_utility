@@ -11,8 +11,8 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use aws_lc_rs::{digest, rand};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use dbms_core::*;
 use serde_json::{Value as Json, json};
-use sqv_core::*;
 use tokio::sync::mpsc;
 
 use crate::common::{number, opt, text};
@@ -326,7 +326,7 @@ impl SnowflakeDriver {
 impl Remote for SnowflakeDriver {
     async fn run(&self, sql: &str, opts: &QueryOpts, out: &mpsc::Sender<Batch>) -> Result<()> {
         // No read-only mode on the server side, so only statements that start like a read pass.
-        let word = sqv_core::sql::first_word(sql);
+        let word = dbms_core::sql::first_word(sql);
         if self.read_only && !matches!(word.as_str(), "SELECT" | "SHOW" | "DESC" | "DESCRIBE" | "EXPLAIN" | "WITH") {
             return Err(DbError::Permission("this connection is read-only".into()));
         }
@@ -484,7 +484,7 @@ impl Driver for SnowflakeDriver {
     }
 
     async fn explain(&self, sql: &str) -> Result<Plan> {
-        let sql = sqv_core::sql::single(D, sql)?;
+        let sql = dbms_core::sql::single(D, sql)?;
         let set = self.rows(&format!("EXPLAIN USING JSON {sql}")).await?;
         explain::snowflake_json(&set.rows.first().map(|r| text(r, 0)).unwrap_or_default())
     }

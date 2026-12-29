@@ -1,9 +1,9 @@
 //! Checks the conformance suite itself with an in-memory fake driver.
 
 use async_trait::async_trait;
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
 use futures_util::stream;
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
 
 struct Fake {
     engine: Engine,

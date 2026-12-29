@@ -6,9 +6,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{all, batches, count, drain, table};
-use sqv_core::conformance::{Sample, run};
-use sqv_core::*;
-use sqv_drivers::{Connection, Secrets, connect};
+use dbms_core::conformance::{Sample, run};
+use dbms_core::*;
+use dbms_drivers::{Connection, Secrets, connect};
 
 async fn open() -> Option<Connection> {
     let value = std::env::var("SQV_MSSQL_TEST").ok()?;
@@ -198,7 +198,7 @@ async fn a_session_keeps_its_transaction_and_can_be_cancelled() {
 #[tokio::test]
 async fn the_server_lists_its_databases() {
     let Some(connection) = open().await else { return };
-    let (names, current) = sqv_drivers::schemas::databases(connection.driver.as_ref()).await.unwrap();
+    let (names, current) = dbms_drivers::schemas::databases(connection.driver.as_ref()).await.unwrap();
     assert!(names.iter().any(|(name, access)| name == "master" && *access));
     assert!(names.iter().any(|(name, _)| *name == current), "the database in use is listed: {current}");
 }

@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{count, scratch};
+use dbms_core::*;
+use dbms_drivers::{Secrets, Tunnel, connect, store::Store, trust_host_key};
 use russh::Channel;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
-use sqv_core::*;
-use sqv_drivers::{Secrets, Tunnel, connect, store::Store, trust_host_key};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -280,7 +280,7 @@ fn store_round_trips_and_keeps_secrets_out() {
 #[test]
 #[cfg_attr(not(windows), ignore = "needs the Windows Credential Manager")]
 fn secrets_round_trip_through_the_credential_manager() {
-    use sqv_drivers::store::{load_secrets, save_secrets};
+    use dbms_drivers::store::{load_secrets, save_secrets};
     let id = format!("sqv-test-{}", std::process::id());
     save_secrets(&id, &Secrets { password: Some("p@ss".into()), ssh: None }).unwrap();
     let loaded = load_secrets(&id);
