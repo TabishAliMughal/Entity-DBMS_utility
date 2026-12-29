@@ -107,7 +107,7 @@ pub fn button(id: impl Into<ElementId>, label: &str) -> Button {
 }
 
 pub fn icon_button(id: impl Into<ElementId>, name: &str, tip: &'static str) -> Button {
-    Button::new(id).icon(icon(name)).ghost().small().tooltip(tip)
+    Button::new(id).icon(icon(name)).ghost().small().tooltip(tip).accessibility_label(tip)
 }
 
 pub fn bar(cx: &App) -> Div {

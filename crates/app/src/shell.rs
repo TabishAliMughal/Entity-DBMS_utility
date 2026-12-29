@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -43,8 +43,8 @@ use crate::menus::{self, Menus};
 use crate::object_editor::{Kind, ObjectEditor};
 use crate::objects::{self, Node};
 use crate::query::{
-    FormatSql, LIMITS, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, ToggleComment,
-    format_of, home, limit_name,
+    FormatSql, LIMITS, OpenScript, QueryEvent, QueryTab, RunScript, RunStatement, SaveScript, Stop, Targets,
+    ToggleComment, format_of, home, limit_name,
 };
 use crate::structure::Structure;
 use crate::system::{self, System};
@@ -87,6 +87,7 @@ enum TabKind {
     Query(Entity<QueryTab>),
     Connection(Entity<ConnectionForm>),
     Settings,
+    About,
     /// A tool of one connection: data editor, designer, diagram and the like.
     Tool {
         view: AnyView,
@@ -174,6 +175,9 @@ struct Inspected {
 
 #[derive(Clone)]
 enum Act {
+    /// Open (`true`) or save a script file.
+    ScriptFile(bool),
+    About,
     Tool(Tool, String, String, String),
     LoadSchema(String, String),
     NewQuery(Option<String>),
@@ -466,6 +470,7 @@ impl Shell {
         })
         .detach();
         shell.focus.focus(window, cx);
+        window.set_window_title(crate::NAME);
         shell
     }
 
@@ -550,13 +555,25 @@ impl Shell {
         let query = cx.new(|cx| QueryTab::new(connection, sql, window, cx));
         let events = vec![
             cx.observe(&query, |_, _, cx| cx.notify()),
-            cx.subscribe(&query, |this, query, event: &QueryEvent, cx| match event {
+            cx.subscribe_in(&query, window, |this, query, event: &QueryEvent, window, cx| match event {
+                QueryEvent::Target => {
+                    let query = query.clone();
+                    if let Some(id) = query.read(cx).connection_id.clone() {
+                        this.connect(id, cx);
+                    }
+                    this.bind(&query, cx);
+                    this.save_session(cx);
+                }
+                QueryEvent::Sql(sql) => {
+                    let id = query.read(cx).connection_id.clone();
+                    this.new_query(id, sql.clone(), window, cx);
+                }
                 QueryEvent::Limit(limit) => {
                     let limit = *limit;
                     this.change_settings(cx, |s| s.row_limit = limit);
                 }
                 QueryEvent::Named(name) => {
-                    let tab = this.tabs.iter_mut().find(|t| matches!(&t.kind, TabKind::Query(q) if *q == query));
+                    let tab = this.tabs.iter_mut().find(|t| matches!(&t.kind, TabKind::Query(q) if q == query));
                     if let Some(tab) = tab {
                         tab.title = name.clone();
                         cx.notify();
@@ -652,8 +669,10 @@ impl Shell {
             .as_ref()
             .and_then(|id| Some(self.live.get(id)?.catalog.clone()))
             .unwrap_or_default();
+        let targets = self.targets(query.read(cx).connection_id.as_deref());
         query.update(cx, |query, cx| {
             query.connect(bound, production, limit, slot);
+            query.set_targets(targets, cx);
             query.complete_with(catalog, cx);
             cx.notify();
         });
@@ -846,6 +865,11 @@ impl Shell {
             let file_bytes = match &profile.target {
                 Target::File { path } => tokio::fs::metadata(path).await.ok().map(|m| m.len()),
                 _ => None,
+            };
+            let mysql = profile.engine.dialect() == Dialect::MySql;
+            let databases = match current.filter(|_| mysql) {
+                Some(current) => (databases.0, current),
+                None => databases,
             };
             Ok::<_, sqv_core::DbError>((connection, info, catalog, unloaded, databases, file_bytes))
         };
@@ -1244,14 +1268,14 @@ impl Shell {
     /// Closes a tab, asking first when edits would be lost.
     fn ask_close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(TabKind::Query(query)) = self.tabs.get(index).map(|t| &t.kind)
-            && query.read(cx).owns_transaction()
+            && (query.read(cx).owns_transaction() || query.read(cx).pending(cx))
         {
             let query = query.clone();
             let answer = window.prompt(
                 PromptLevel::Warning,
-                "Close and roll back the transaction?",
-                Some("The transaction opened in this tab has not been committed."),
-                &["Roll back and close", "Cancel"],
+                "Close and lose the changes?",
+                Some("This tab has unsaved result edits or a transaction that was not committed."),
+                &["Discard and close", "Cancel"],
                 cx,
             );
             cx.spawn_in(window, async move |this, cx| {
@@ -1597,7 +1621,14 @@ impl Shell {
                 remember(&mut self.recent.tables, table);
                 data::save("recent.toml", &self.recent);
                 let dialect = dialect(self, &id);
-                let name = dialect.qualify(object.schema.as_deref(), &object.name);
+                let database = self.live.get(&id).map(|l| l.database.clone()).filter(|d| !d.is_empty());
+                let database = database.or_else(|| objects::split(&id).1.map(str::to_owned)).unwrap_or_else(|| {
+                    match self.profile(&id).map(|p| &p.target) {
+                        Some(Target::Host(host)) => host.database.clone().unwrap_or_default(),
+                        _ => String::new(),
+                    }
+                });
+                let name = dialect.qualify_in(&database, object.schema.as_deref(), &object.name);
                 let sql = match dialect {
                     Dialect::MsSql => format!("SELECT TOP 1000 * FROM {name};"),
                     Dialect::Oracle => format!("SELECT * FROM {name} FETCH FIRST 1000 ROWS ONLY;"),
@@ -1607,7 +1638,14 @@ impl Shell {
                 };
                 self.new_query(Some(id), sql, window, cx);
                 if let TabKind::Query(query) = &self.tabs[self.active].kind {
-                    query.clone().update(cx, |query, cx| query.run_when_connected(cx));
+                    query.clone().update(cx, |query, cx| {
+                        if dialect == Dialect::MySql
+                            && let Some(schema) = &object.schema
+                        {
+                            query.wrote_for(dialect, schema.clone());
+                        }
+                        query.run_when_connected(cx);
+                    });
                 }
             }
             Act::Ddl(id, object) => {
@@ -1650,6 +1688,8 @@ impl Shell {
             Act::CheckUpdate => self.check_update(cx),
             Act::Split => self.toggle_split(window, cx),
             Act::Logs => cx.open_with_system(&data::log_dir()),
+            Act::ScriptFile(open) => self.script(open, window, cx),
+            Act::About => self.open_about(window, cx),
             Act::Change(change) => self.open_change(change, window, cx),
             Act::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Act::ScriptDrop(id, object) => {
@@ -1750,6 +1790,8 @@ impl Shell {
             ("Check for updates".into(), Act::CheckUpdate),
             ("Split view".into(), Act::Split),
             ("Open logs folder".into(), Act::Logs),
+            ("Open script file".into(), Act::ScriptFile(true)),
+            ("About".into(), Act::About),
         ];
         for profile in &self.store.connections {
             let (id, name) = (profile.id.clone(), &profile.name);
@@ -1783,6 +1825,7 @@ impl Shell {
         }
         if matches!(self.tabs[self.active].kind, TabKind::Query(_)) {
             commands.push(("Save statement or selection as a snippet".into(), Act::SaveSnippet));
+            commands.push(("Save script file".into(), Act::ScriptFile(false)));
         }
         for snippet in &self.snippets.entries {
             commands.push((format!("Snippet: {}", snippet.name), Act::Snippet(snippet.sql.clone())));
@@ -1862,6 +1905,7 @@ impl Shell {
             let (name, color) = match &tab.kind {
                 TabKind::Home => ("house", None),
                 TabKind::Settings => ("settings", None),
+                TabKind::About => ("database", None),
                 TabKind::Connection(_) => ("plug", None),
                 TabKind::Tool { connection, icon, .. } => {
                     (*icon, self.profile(connection).and_then(|p| color_of(p.color.as_deref())))
@@ -1963,7 +2007,7 @@ impl Shell {
             // Closing several at once never throws work away.
             let unsaved = match &self.tabs[i].kind {
                 TabKind::Tool { dirty, .. } => *dirty,
-                TabKind::Query(query) => query.read(cx).owns_transaction(),
+                TabKind::Query(query) => query.read(cx).owns_transaction() || query.read(cx).pending(cx),
                 _ => false,
             };
             if unsaved {
@@ -1992,7 +2036,9 @@ impl Shell {
         let nav = |id: &'static str, name: &str, tip: &'static str, enabled: bool| {
             Button::new(id).icon(icon(name)).ghost().small().tooltip(tip).disabled(!enabled)
         };
-        // The title bar is the menu bar: one row for both.
+        // The title bar is the menu bar: one row for both. Its free space moves the window, so every
+        // group of controls occludes it; without that Windows takes their clicks for the caption.
+        let group = || h_flex().flex_none().gap_2().items_center().occlude();
         let menu = h_flex()
             .flex_1()
             .w_0()
@@ -2001,38 +2047,52 @@ impl Shell {
             .pr_2()
             .items_center()
             .child(
-                Button::new("sidebar")
-                    .icon(icon("panel-left"))
-                    .ghost()
-                    .small()
-                    .tooltip("Sidebar (Ctrl+B)")
-                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.sidebar = !s.sidebar))),
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .items_center()
+                    .child(img(app_image()).size(px(18.)))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(crate::NAME)),
             )
             .child(
-                nav("back", "arrow-left", "Previous object", self.trail_at > 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.travel(-1, cx))),
-            )
-            .child(
-                nav("forward", "arrow-right", "Next object", self.trail_at + 1 < self.trail.len())
-                    .on_click(cx.listener(|this, _, _, cx| this.travel(1, cx))),
-            )
-            .child(nav("up", "arrow-up", "Up to the connection", self.inspected.is_some()).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.inspected = None;
-                    cx.notify();
-                },
-            )))
-            .child(
-                Button::new("refresh")
-                    .icon(icon("refresh-cw"))
-                    .ghost()
-                    .small()
-                    .tooltip("Reload the object tree")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(id) = refresh.clone() {
-                            this.load_catalog(id, cx);
-                        }
-                    })),
+                group()
+                    .child(
+                        Button::new("sidebar")
+                            .icon(icon("panel-left"))
+                            .ghost()
+                            .small()
+                            .tooltip("Sidebar (Ctrl+B)")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.sidebar = !s.sidebar)),
+                            ),
+                    )
+                    .child(self.file_menu(cx))
+                    .child(
+                        nav("back", "arrow-left", "Previous object", self.trail_at > 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.travel(-1, cx))),
+                    )
+                    .child(
+                        nav("forward", "arrow-right", "Next object", self.trail_at + 1 < self.trail.len())
+                            .on_click(cx.listener(|this, _, _, cx| this.travel(1, cx))),
+                    )
+                    .child(nav("up", "arrow-up", "Up to the connection", self.inspected.is_some()).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.inspected = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new("refresh")
+                            .icon(icon("refresh-cw"))
+                            .ghost()
+                            .small()
+                            .tooltip("Reload the object tree")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = refresh.clone() {
+                                    this.load_catalog(id, cx);
+                                }
+                            })),
+                    ),
             )
             .child(
                 h_flex()
@@ -2048,30 +2108,35 @@ impl Shell {
                     .child(crumbs.join("  >  ")),
             )
             .child(
-                Button::new("palette")
-                    .icon(icon("search"))
-                    .ghost()
-                    .small()
-                    .tooltip("Command palette (Ctrl+K)")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-            )
-            .child(
-                Button::new("split")
-                    .icon(icon("columns-2"))
-                    .ghost()
-                    .small()
-                    .selected(self.other.is_some())
-                    .tooltip("Split view (Ctrl+\\)")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
-            )
-            .child(
-                Button::new("inspector")
-                    .icon(icon("panel-right"))
-                    .ghost()
-                    .small()
-                    .selected(self.settings.inspector)
-                    .tooltip("Details panel (Ctrl+I)")
-                    .on_click(cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.inspector = !s.inspector))),
+                group()
+                    .child(
+                        Button::new("palette")
+                            .icon(icon("search"))
+                            .ghost()
+                            .small()
+                            .tooltip("Command palette (Ctrl+K)")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+                    )
+                    .child(
+                        Button::new("split")
+                            .icon(icon("columns-2"))
+                            .ghost()
+                            .small()
+                            .selected(self.other.is_some())
+                            .tooltip("Split view (Ctrl+\\)")
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
+                    )
+                    .child(
+                        Button::new("inspector")
+                            .icon(icon("panel-right"))
+                            .ghost()
+                            .small()
+                            .selected(self.settings.inspector)
+                            .tooltip("Details panel (Ctrl+I)")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_settings(cx, |s| s.inspector = !s.inspector)),
+                            ),
+                    ),
             );
         TitleBar::new().child(menu)
     }
@@ -2650,6 +2715,131 @@ impl Shell {
             .collect()
     }
 
+    fn about(&self, cx: &mut Context<Self>) -> AnyElement {
+        const REPOSITORY: &str = "https://github.com/TabishAliMughal/Entity-SQLViewer_utility";
+        let line = |label: &'static str, value: String| {
+            h_flex().gap_3().child(div().w(px(90.)).text_color(cx.theme().muted_foreground).child(label)).child(value)
+        };
+        let link = |id: &'static str, label: &'static str, url: String| {
+            Button::new(id).label(label).outline().small().on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_sm()
+            .child(img(app_image()).size(px(64.)))
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child(crate::NAME))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(line("Version", env!("CARGO_PKG_VERSION").into()))
+                    .child(line("Publisher", "Entity Corporation".into()))
+                    .child(line("Licence", "MIT, Copyright (c) 2026 Entity Corporation".into())),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(link("repository", "Source code", REPOSITORY.into()))
+                    .child(link("releases", "Releases", format!("{REPOSITORY}/releases")))
+                    .child(
+                        Button::new("check-update")
+                            .label("Check for updates")
+                            .outline()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().position(|t| matches!(t.kind, TabKind::About)) {
+            Some(index) => self.activate(index),
+            None => {
+                self.tabs.push(TabState { title: "About".into(), kind: TabKind::About, _events: Vec::new() });
+                self.active = self.tabs.len() - 1;
+            }
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens or saves a script, from the File menu; opening needs a query tab and makes one.
+    fn script(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.tabs[self.active].kind, TabKind::Query(_)) {
+            if !open {
+                return;
+            }
+            self.new_query(None, String::new(), window, cx);
+        }
+        if let TabKind::Query(query) = &self.tabs[self.active].kind {
+            query.clone().update(cx, |query, cx| {
+                if open {
+                    query.open_script(window, cx);
+                } else {
+                    query.save_script(cx);
+                }
+            });
+        }
+    }
+
+    fn file_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = cx.entity();
+        let query = matches!(self.tabs[self.active].kind, TabKind::Query(_));
+        Button::new("file-menu").label("File").ghost().small().dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+            let item = |label: &'static str, run: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
+                let shell = shell.clone();
+                PopupMenuItem::new(label)
+                    .on_click(move |_, window, cx| shell.update(cx, |this, cx| run(this, window, cx)))
+            };
+            menu.item(item("New query    Ctrl+T", |t, w, cx| t.new_query(None, String::new(), w, cx)))
+                .item(item("Open script…    Ctrl+O", |t, w, cx| t.script(true, w, cx)))
+                .item(item("Save script    Ctrl+S", |t, w, cx| t.script(false, w, cx)).disabled(!query))
+                .separator()
+                .item(item("Settings    Ctrl+,", |t, _, cx| t.open_settings(cx)))
+                .item(item("Command palette    Ctrl+K", |t, w, cx| t.open_palette(w, cx)))
+                .item(item("About", |t, w, cx| t.open_about(w, cx)))
+                .separator()
+                .item(item("Exit", |t, w, cx| {
+                    t.save_session(cx);
+                    if t.ask_transactions(None, Then::Quit, w, cx) {
+                        w.remove_window();
+                    }
+                }))
+        })
+    }
+
+    /// The connections and databases a query tab can switch between, and what edits its results.
+    fn targets(&self, id: Option<&str>) -> Targets {
+        let connections = self.store.connections.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let Some(id) = id else { return Targets { connections, ..Targets::default() } };
+        let (base, other) = objects::split(id);
+        let ctx = self.tool_ctx(id);
+        let database = self.live.get(id).map(|l| l.database.clone()).filter(|d| !d.is_empty());
+        let database = database.or_else(|| other.map(str::to_owned)).unwrap_or_default();
+        let mut databases = Vec::new();
+        if let Some(live) = self.live.get(base).filter(|l| l.connection.is_some()) {
+            let names: Vec<String> = if !live.databases.is_empty() {
+                live.databases.iter().filter(|d| d.1).map(|d| d.0.clone()).collect()
+            } else if self.profile(base).is_some_and(|p| p.engine.dialect() == Dialect::MySql) {
+                let mut names: Vec<String> = live.catalog.schemas.iter().map(|s| s.name.clone()).collect();
+                names.extend(live.unloaded.iter().cloned());
+                names.sort();
+                names
+            } else {
+                Vec::new()
+            };
+            databases.extend(names.into_iter().map(|name| {
+                let own = name == live.database;
+                let id = if own { base.to_owned() } else { format!("{base}{}{name}", objects::DATABASE) };
+                (id, name)
+            }));
+        }
+        Targets { ctx, connections, databases, database }
+    }
+
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = |title: &'static str, description: &'static str, control: AnyElement, cx: &App| {
             h_flex()
@@ -2943,6 +3133,7 @@ impl Shell {
             TabKind::Query(query) => query.clone().into_any_element(),
             TabKind::Connection(form) => form.clone().into_any_element(),
             TabKind::Settings => self.settings_page(cx),
+            TabKind::About => self.about(cx),
             TabKind::Tool { view, .. } => view.clone().into_any_element(),
         }
     }
@@ -3063,6 +3254,13 @@ fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
         _ => None,
     }
+}
+
+/// The app's icon, for the title bar and About.
+fn app_image() -> Arc<Image> {
+    static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    let load = || Arc::new(Image::from_bytes(ImageFormat::Ico, include_bytes!("../resources/app.ico").to_vec()));
+    ICON.get_or_init(load).clone()
 }
 
 struct Database {

@@ -16,15 +16,18 @@ use gpui_kit::*;
 use sqv_core::edit;
 use sqv_core::transfer::{Format, InsertTarget, TextOptions, export, plain};
 use sqv_core::{
-    Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Session, Value, sql,
+    Batch, CancelToken, Catalog, DbError, Dialect, QueryOpts, QueryResult, ResultColumn, Row, Scope, Session, Table,
+    Value, sql,
 };
 use sqv_drivers::Connection;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::complete::Completions;
+use crate::data_tab::{self, DataTab};
 use crate::grid::{CopyAll, CopyCell, CopyRow, CopyRowInsert, CopyRowJson, Data, Grid, ReloadResult};
+use crate::tool::{Ctx, ToolEvent};
 use crate::tx::{self, Slot, Tx};
-use crate::{icon, menus, plan, rt};
+use crate::{icon, menus, objects, plan, rt};
 
 actions!(query, [RunStatement, RunScript, Stop, FormatSql, ToggleComment, OpenScript, SaveScript]);
 
@@ -37,6 +40,10 @@ pub enum QueryEvent {
     Limit(usize),
     /// A statement may have changed the schema.
     SchemaChanged(String),
+    /// The toolbar chose another connection or database.
+    Target,
+    /// Open this SQL in a new editor tab of the same connection.
+    Sql(String),
 }
 
 struct ResultSet {
@@ -45,6 +52,7 @@ struct ResultSet {
     message: String,
     /// Set for the result of Explain.
     plan: Option<Arc<Vec<plan::Step>>>,
+    editable: Editable,
 }
 
 /// What a running script reports while it runs.
@@ -97,6 +105,13 @@ pub struct QueryTab {
     pub status: String,
     /// The file the text was opened from or saved to.
     file: Option<std::path::PathBuf>,
+    targets: Targets,
+    /// The dialect and database the text was written for.
+    written: Option<(Dialect, String)>,
+    /// The toolbar asked for another target and it has not arrived yet.
+    switching: bool,
+    /// The database name to replace in the text: dialect, old, new.
+    rename: Option<(Dialect, String, String)>,
     _events: Vec<Subscription>,
 }
 
@@ -119,6 +134,11 @@ impl QueryTab {
                         table.delegate_mut().filter_later(&text, cx);
                         table.refresh(cx);
                     });
+                    for set in &this.results {
+                        if let Editable::View(view, _) = &set.editable {
+                            view.update(cx, |view, cx| view.filter_rows(&text, cx));
+                        }
+                    }
                 }
             }),
             cx.subscribe_in(&table, window, |this, table, event: &TableEvent, _, cx| {
@@ -173,6 +193,10 @@ impl QueryTab {
             selected: None,
             status: String::new(),
             file: None,
+            targets: Targets::default(),
+            written: None,
+            switching: false,
+            rename: None,
             _events: events,
         }
     }
@@ -196,6 +220,12 @@ impl QueryTab {
         if !same {
             self.close();
             self.session = Arc::default();
+            // Their rows belong to the connection left behind.
+            for set in &mut self.results {
+                if !matches!(set.editable, Editable::Unknown | Editable::No(_)) {
+                    set.editable = Editable::No("the connection changed; run the query again".into());
+                }
+            }
         }
         (self.connection, self.dialect, self.read_only) = (connection, dialect, read_only);
     }
@@ -324,7 +354,9 @@ impl QueryTab {
                         let data = Arc::new(plan::table(&steps));
                         let message = format!("{} plan steps", steps.len());
                         this.status.clone_from(&message);
-                        this.results = vec![ResultSet { sql: statement, data, message, plan: Some(Arc::new(steps)) }];
+                        let editable = Editable::Unknown;
+                        this.results =
+                            vec![ResultSet { sql: statement, data, message, plan: Some(Arc::new(steps)), editable }];
                         this.show(0, cx);
                     }
                     Ok(Err(e)) => (this.status, this.error) = ("Failed".into(), Some(e.to_string())),
@@ -340,6 +372,11 @@ impl QueryTab {
     /// Runs statements, each with the editor line it starts on.
     fn start(&mut self, statements: Vec<(usize, String)>, cx: &mut Context<Self>) {
         if self.running.is_some() || self.explaining {
+            return;
+        }
+        if self.pending(cx) {
+            self.error = Some("The result has unsaved changes: Save or Discard them first.".into());
+            cx.notify();
             return;
         }
         match statements.iter().find_map(|(_, s)| sql::risk(s, self.production)) {
@@ -519,7 +556,8 @@ impl QueryTab {
     /// Puts what has arrived of the running statement on screen.
     fn progress(&mut self, step: Progress, cx: &mut Context<Self>) {
         if let Progress::Statement(sql) = step {
-            self.results.push(ResultSet { sql, data: Arc::default(), message: String::new(), plan: None });
+            let editable = Editable::Unknown;
+            self.results.push(ResultSet { sql, data: Arc::default(), message: String::new(), plan: None, editable });
             return;
         }
         let Some(index) = self.results.len().checked_sub(1) else { return };
@@ -574,6 +612,7 @@ impl QueryTab {
             self.show(index, cx);
         }
         let changes_schema = |s: &String| ["CREATE", "DROP", "ALTER", "RENAME"].contains(&sql::first_word(s).as_str());
+        self.look_for_tables(cx);
         if outcome.ran.iter().any(changes_schema)
             && let Some(id) = &self.connection_id
         {
@@ -626,7 +665,8 @@ impl QueryTab {
 
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(set) = self.results.get(self.current) else { return };
-        let (data, dialect) = (set.data.clone(), self.dialect);
+        let data = self.view().map_or_else(|| set.data.clone(), |view| Arc::new(view.read(cx).data()));
+        let dialect = self.dialect;
         let chosen = cx.prompt_for_new_path(&home(), Some("result.csv"));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else { return };
@@ -682,7 +722,7 @@ impl QueryTab {
         });
     }
 
-    fn open_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
         cx.spawn_in(window, async move |this, cx| {
@@ -705,7 +745,7 @@ impl QueryTab {
         .detach();
     }
 
-    fn save_script(&mut self, cx: &mut Context<Self>) {
+    pub fn save_script(&mut self, cx: &mut Context<Self>) {
         let known = self.file.clone();
         let chosen = known.is_none().then(|| cx.prompt_for_new_path(&home(), Some("query.sql")));
         cx.spawn(async move |this, cx| {
@@ -771,6 +811,8 @@ impl QueryTab {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(self.target_pickers(running, cx))
+            .child(div().w_px().h_4().mx_1().bg(cx.theme().border))
             .child(
                 button("run", "Run", "play")
                     .tooltip("Run the selection or the statement at the cursor (Ctrl+Enter)")
@@ -853,23 +895,22 @@ impl QueryTab {
                     .tooltip("Format the selection or the script (Ctrl+Shift+F)")
                     .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
             )
-            .child(
-                button("open", "Open", "folder-open")
-                    .tooltip("Open a script file (Ctrl+O)")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_script(window, cx))),
-            )
-            .child(
-                button("save-script", "Save", "save")
-                    .tooltip("Save the script (Ctrl+S)")
-                    .on_click(cx.listener(|this, _, _, cx| this.save_script(cx))),
-            )
             .child(div().flex_1())
             .children(self.read_only.then(|| div().text_xs().text_color(cx.theme().danger).child("Read-only")))
     }
 
     fn results_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.table.read(cx).delegate().view.len();
-        let total = self.results.get(self.current).map_or(0, |r| r.data.rows.len());
+        let (shown, total) = match self.view() {
+            Some(view) => view.read(cx).counts(),
+            None => (
+                self.table.read(cx).delegate().view.len(),
+                self.results.get(self.current).map_or(0, |r| r.data.rows.len()),
+            ),
+        };
+        let why = match self.results.get(self.current).map(|r| &r.editable) {
+            Some(Editable::No(why)) => Some(format!("Read-only result: {why}.")),
+            _ => None,
+        };
         let many = self.results.len() > 1;
         h_flex()
             .gap_1()
@@ -890,7 +931,16 @@ impl QueryTab {
                 }))
             }))
             .child(div().w_64().child(Input::new(&self.filter).small().cleanable(true)))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .px_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .children(why),
+            )
             .children(self.running.is_some().then(|| {
                 h_flex().gap_2().items_center().child(Spinner::new().small()).child(
                     Button::new("cancel")
@@ -907,10 +957,11 @@ impl QueryTab {
             }))
             .child(
                 Button::new("export")
-                    .label("Export")
                     .icon(icon("download"))
                     .ghost()
                     .small()
+                    .tooltip("Export the rows to a file")
+                    .accessibility_label("Export")
                     .disabled(total == 0)
                     .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
             )
@@ -921,7 +972,10 @@ impl QueryTab {
             .flex_1()
             .min_h_0()
             .child(self.results_bar(cx))
-            .child(div().flex_1().min_h_0().child(DataTable::new(&self.table).bordered(false)))
+            .child(div().flex_1().min_h_0().child(match self.view() {
+                Some(view) => view.clone().into_any_element(),
+                None => DataTable::new(&self.table).bordered(false).into_any_element(),
+            }))
             .into_any_element()
     }
 
@@ -966,6 +1020,306 @@ impl QueryTab {
             Some(_) => Some(self.grid_view(cx)),
         };
         v_flex().size_full().children(error).children(body).into_any_element()
+    }
+}
+
+/// Above this many rows a result stays read-only: the editable view sorts and filters on the UI thread.
+const EDITABLE_ROWS: usize = 100_000;
+
+/// Whether a result's rows can be written back.
+enum Editable {
+    /// Not looked at yet, or not a result of rows.
+    Unknown,
+    No(String),
+    /// The table and its name for every result column.
+    Yes(Box<Table>, Vec<String>),
+    View(Entity<DataTab>, #[allow(dead_code)] Vec<Subscription>),
+}
+
+/// The table behind a result and its column names, or why the result is read-only. `session` is the
+/// one the statement ran on, so that its current database and schema are the ones used.
+async fn resolve(
+    ctx: Ctx,
+    session: Arc<Tx>,
+    source: sql::Source,
+    shown: Vec<String>,
+) -> Result<(Table, Vec<String>), String> {
+    let d = ctx.dialect;
+    let now = match d {
+        Dialect::Postgres | Dialect::Redshift | Dialect::DuckDb => Some("SELECT current_database(), current_schema()"),
+        Dialect::MsSql => Some("SELECT DB_NAME(), SCHEMA_NAME()"),
+        Dialect::MySql => Some("SELECT DATABASE(), DATABASE()"),
+        Dialect::Oracle => {
+            Some("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual")
+        }
+        _ => None,
+    };
+    let (mut database, mut current) = (String::new(), None);
+    if let Some(query) = now {
+        let found = tx::fetch(&session, query).await.map_err(|e| e.to_string())?;
+        let text = |i: usize| found.rows.first().and_then(|r| r.get(i)).and_then(plain);
+        (database, current) = (text(0).unwrap_or_default(), text(1));
+    }
+    let mut parts = source.table;
+    let Some(table) = parts.pop() else { return Err("it does not read from one table".into()) };
+    let schema = parts.pop();
+    if let Some(named) = parts.pop()
+        && !named.is(&database)
+    {
+        return Err("the table is in another database".into());
+    }
+    let mut schema_name = schema.as_ref().map(|s| s.text.clone()).or(current);
+    // PostgreSQL searches a path of schemas; ask it which one the name meant.
+    if schema.is_none() && d == Dialect::Postgres {
+        let name = if table.quoted { d.quote(&table.text) } else { table.text.clone() };
+        let query = format!(
+            "SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.oid = to_regclass({})",
+            d.literal(&name)
+        );
+        let found = tx::fetch(&session, &query).await.map_err(|e| e.to_string())?;
+        schema_name = found.rows.first().and_then(|r| r.first()).and_then(plain);
+    }
+    let named = |s: &str| match (&schema, &schema_name) {
+        (Some(written), _) => written.is(s),
+        (None, Some(current)) => current == s,
+        (None, None) => true,
+    };
+    let find = |catalog: &Catalog| {
+        let tables = || catalog.schemas.iter().filter(|s| named(&s.name)).flat_map(|s| &s.tables);
+        tables().find(|t| t.name == table.text).or_else(|| tables().find(|t| table.is(&t.name))).cloned()
+    };
+    let found = match find(&ctx.catalog) {
+        Some(found) => Some(found),
+        // A schema the browser has not read yet.
+        None => {
+            let scope = Scope { database: None, schema: schema_name.clone() };
+            find(&ctx.driver().catalog(&scope).await.map_err(|e| e.to_string())?)
+        }
+    };
+    let Some(found) = found else { return Err("it is a view, or the table was not found".into()) };
+    let key = data_tab::key_columns(&found);
+    if key.is_empty() {
+        return Err(format!("{} has no primary key", found.name));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for column in &shown {
+        let real = found.columns.iter().find(|c| c.name == *column);
+        let real = real.or_else(|| found.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)));
+        match real {
+            Some(c) if !names.contains(&c.name) => names.push(c.name.clone()),
+            _ => return Err(format!("the column {column} is not one column of {}", found.name)),
+        }
+    }
+    if let Some(missing) = key.iter().find(|k| !names.contains(k)) {
+        return Err(format!("the key column {missing} is not selected"));
+    }
+    Ok((found, names))
+}
+
+/// Runs one statement again on `session`, keeping at most `limit` rows.
+pub async fn read_rows(
+    connection: Arc<Connection>,
+    session: Arc<Tx>,
+    sql: String,
+    limit: usize,
+) -> sqv_core::Result<Vec<Row>> {
+    let mut held = session.session.lock().await;
+    if held.is_none() {
+        *held = Some(connection.driver.session().await?);
+    }
+    let Some(held) = held.as_mut() else { return Ok(Vec::new()) };
+    let (progress, mut steps) = tokio::sync::mpsc::unbounded_channel();
+    run_one(held.as_mut(), &sql, QueryOpts::default(), limit, &progress).await?;
+    drop(progress);
+    let mut rows = Vec::new();
+    while let Some(step) = steps.recv().await {
+        if let Progress::Rows(chunk) = step {
+            rows.extend(chunk);
+        }
+    }
+    Ok(rows)
+}
+
+/// The connection and database a tab can choose between.
+#[derive(Default)]
+pub struct Targets {
+    /// What the tool tabs work with; `None` while not connected.
+    pub ctx: Option<Ctx>,
+    /// (id, name) of every saved connection.
+    pub connections: Vec<(String, String)>,
+    /// Databases of the tab's server, each with the id a tab on it has.
+    pub databases: Vec<(String, String)>,
+    /// The database the connection is in.
+    pub database: String,
+}
+
+impl QueryTab {
+    /// What the toolbar offers, and the result editor works with.
+    pub fn set_targets(&mut self, targets: Targets, cx: &mut Context<Self>) {
+        if let Some(ctx) = &targets.ctx
+            && !targets.database.is_empty()
+        {
+            // A query written for the database left behind follows the one just chosen.
+            match &self.written {
+                Some((d, old)) if self.switching && *d == ctx.dialect && *old != targets.database => {
+                    self.rename = Some((ctx.dialect, old.clone(), targets.database.clone()));
+                    self.written = Some((ctx.dialect, targets.database.clone()));
+                }
+                Some(_) if !self.switching => {}
+                _ => self.written = Some((ctx.dialect, targets.database.clone())),
+            }
+            self.switching = false;
+        }
+        self.targets = targets;
+        cx.notify();
+    }
+
+    /// The database the text names, when that is not yet known from the connection.
+    pub fn wrote_for(&mut self, dialect: Dialect, database: String) {
+        self.written = Some((dialect, database));
+    }
+
+    fn choose(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.connection_id.as_ref() == Some(&id) {
+            return;
+        }
+        self.switching = true;
+        self.connection_id = Some(id);
+        cx.emit(QueryEvent::Target);
+        cx.notify();
+    }
+
+    /// Unsaved changes in a result grid.
+    pub fn pending(&self, cx: &App) -> bool {
+        self.results.iter().any(|r| matches!(&r.editable, Editable::View(view, _) if view.read(cx).pending()))
+    }
+
+    /// Finds out which results can be edited.
+    fn look_for_tables(&mut self, cx: &mut Context<Self>) {
+        let session = tx::current(&self.slot).unwrap_or_else(|| self.session.clone());
+        for (index, set) in self.results.iter_mut().enumerate() {
+            if set.plan.is_some() || set.data.columns.is_empty() {
+                continue;
+            }
+            let why = match sql::editable_source(self.dialect, &set.sql) {
+                Err(why) => why.to_owned(),
+                Ok(_) if self.read_only => "the connection is read-only".to_owned(),
+                Ok(_) if self.dialect == Dialect::ClickHouse => {
+                    "ClickHouse changes rows with asynchronous mutations".to_owned()
+                }
+                Ok(_) if set.data.rows.len() > EDITABLE_ROWS => format!("it has more than {EDITABLE_ROWS} rows"),
+                Ok(source) => {
+                    let Some(ctx) = self.targets.ctx.clone() else { continue };
+                    let shown = set.data.columns.iter().map(|c| c.name.clone()).collect();
+                    let task = rt().spawn(resolve(ctx, session.clone(), source, shown));
+                    let data = set.data.clone();
+                    cx.spawn(async move |this, cx| {
+                        let found = task.await.unwrap_or_else(|e| Err(e.to_string()));
+                        this.update(cx, |this, cx| {
+                            // Another run may have replaced the results meanwhile.
+                            let Some(set) = this.results.get_mut(index).filter(|r| Arc::ptr_eq(&r.data, &data)) else {
+                                return;
+                            };
+                            set.editable = match found {
+                                Ok((table, names)) => Editable::Yes(Box::new(table), names),
+                                Err(why) => Editable::No(why),
+                            };
+                            cx.notify();
+                        })
+                    })
+                    .detach();
+                    continue;
+                }
+            };
+            set.editable = Editable::No(why);
+        }
+    }
+
+    /// Builds the editable view of the shown result once its table is known.
+    fn make_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = self.results.get_mut(self.current) else { return };
+        if !matches!(set.editable, Editable::Yes(..)) {
+            return;
+        }
+        let Some(ctx) = self.targets.ctx.clone() else { return };
+        let Editable::Yes(table, names) = std::mem::replace(&mut set.editable, Editable::Unknown) else { return };
+        let source = data_tab::Source {
+            sql: set.sql.clone(),
+            session: self.session.clone(),
+            limit: if sql::has_limit(&set.sql) || self.row_limit == 0 { usize::MAX } else { self.row_limit },
+        };
+        let rows = set.data.rows.clone();
+        let filter = self.filter.read(cx).value().to_string();
+        let view = cx.new(|cx| DataTab::of_result(ctx, *table, names, rows, source, &filter, window, cx));
+        let events = vec![
+            cx.observe(&view, |this, view, cx| {
+                this.selected = view.read(cx).selection();
+                cx.notify();
+            }),
+            cx.subscribe(&view, |_, _, event: &ToolEvent, cx| {
+                if let ToolEvent::Sql(sql) = event {
+                    cx.emit(QueryEvent::Sql(sql.clone()));
+                }
+            }),
+        ];
+        set.editable = Editable::View(view, events);
+    }
+
+    fn view(&self) -> Option<&Entity<DataTab>> {
+        match &self.results.get(self.current)?.editable {
+            Editable::View(view, _) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn target_pickers(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let held = running || self.owns_transaction() || self.pending(cx);
+        let picker = |id: &'static str,
+                      label: String,
+                      tip: &'static str,
+                      choices: Vec<(String, String)>,
+                      chosen: Option<String>,
+                      cx: &mut Context<Self>| {
+            let this = cx.entity();
+            Button::new(id)
+                .label(label)
+                .outline()
+                .small()
+                .dropdown_caret(true)
+                .disabled(held)
+                .tooltip(if held { "Finish the statement, transaction or changes of this tab first" } else { tip })
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (target, name) in &choices {
+                        let (this, target, checked) = (this.clone(), target.clone(), chosen.as_ref() == Some(target));
+                        menu =
+                            menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(move |_, _, cx| {
+                                this.update(cx, |this, cx| this.choose(target.clone(), cx));
+                            }));
+                    }
+                    menu.max_h(px(360.)).scrollable(true)
+                })
+        };
+        let id = self.connection_id.as_deref();
+        let base = id.map(|id| objects::split(id).0.to_owned());
+        let name = self.targets.connections.iter().find(|c| Some(&c.0) == base.as_ref()).map(|c| c.1.clone());
+        let database = self.written.as_ref().map_or(&self.targets.database, |w| &w.1).clone();
+        // The entry ticked is the database shown, whichever id the tab uses to get there.
+        let current = self.targets.databases.iter().find(|d| d.1 == database).map(|d| d.0.clone());
+        let database = if database.is_empty() { "Choose database".to_owned() } else { database };
+        h_flex()
+            .gap_1()
+            .child(picker(
+                "connection",
+                name.unwrap_or_else(|| "Choose connection".into()),
+                "Connection this tab runs on",
+                self.targets.connections.clone(),
+                base,
+                cx,
+            ))
+            .children((!self.targets.databases.is_empty()).then(|| {
+                picker("database", database, "Database this tab runs on", self.targets.databases.clone(), current, cx)
+            }))
     }
 }
 
@@ -1073,7 +1427,16 @@ fn commented(lines: &str) -> String {
 }
 
 impl Render for QueryTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((dialect, old, new)) = self.rename.take() {
+            let text = self.text(cx);
+            let renamed = sql::rename_database(dialect, &text, &old, &new);
+            if renamed != text {
+                self.editor.update(cx, |editor, cx| editor.replace_all(renamed, window, cx));
+                self.status = format!("The query now names {new} instead of {old}.");
+            }
+        }
+        self.make_view(window, cx);
         v_flex()
             .size_full()
             .key_context("Query")

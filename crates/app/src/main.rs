@@ -42,6 +42,9 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("cannot start the async runtime"))
 }
 
+/// The window title, the title bar's and About's.
+pub const NAME: &str = "Entity SQL Viewer";
+
 pub fn icon(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }

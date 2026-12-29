@@ -67,8 +67,7 @@ jobs:
             if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
             $env:ISCC = $iscc
           }
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          ./tools/package.ps1 -Version $version -OutDir dist -Arch ${{ matrix.arch }}
+          ./tools/package.ps1 -OutDir dist -Arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
           name: entity-sql-viewer-${{ matrix.arch }}

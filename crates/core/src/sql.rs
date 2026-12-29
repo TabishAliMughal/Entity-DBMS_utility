@@ -233,6 +233,255 @@ pub fn has_limit(statement: &str) -> bool {
 }
 
 /// The words of a statement outside quotes, comments and parentheses, upper case.
+/// One name part of a statement, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Name {
+    pub text: String,
+    pub quoted: bool,
+}
+
+impl Name {
+    /// Whether this names `other`: exactly when quoted, ignoring case when not.
+    pub fn is(&self, other: &str) -> bool {
+        if self.quoted { self.text == other } else { self.text.eq_ignore_ascii_case(other) }
+    }
+}
+
+struct Token {
+    /// `Some` for a word or a quoted name.
+    name: Option<Name>,
+    /// The punctuation character, `'` for a string literal, else `\0`.
+    mark: char,
+    start: usize,
+    end: usize,
+}
+
+impl Token {
+    fn keyword(&self, word: &str) -> bool {
+        self.name.as_ref().is_some_and(|n| !n.quoted && n.text.eq_ignore_ascii_case(word))
+    }
+}
+
+/// Names and punctuation of a statement; comments are left out.
+fn tokens(d: Dialect, sql: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut chars = sql.char_indices().peekable();
+    let backslash = matches!(d, Dialect::MySql | Dialect::ClickHouse | Dialect::Snowflake);
+    while let Some((start, c)) = chars.next() {
+        let mut name = None;
+        let mut mark = c;
+        match c {
+            c if c.is_whitespace() => continue,
+            '-' if chars.peek().is_some_and(|&(_, n)| n == '-') => {
+                chars.by_ref().find(|&(_, x)| x == '\n');
+                continue;
+            }
+            '#' if d == Dialect::MySql => {
+                chars.by_ref().find(|&(_, x)| x == '\n');
+                continue;
+            }
+            '/' if chars.peek().is_some_and(|&(_, n)| n == '*') => {
+                chars.next();
+                let mut last = ' ';
+                chars.by_ref().find(|&(_, x)| std::mem::replace(&mut last, x) == '*' && x == '/');
+                continue;
+            }
+            '\'' | '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let mut text = String::new();
+                while let Some((_, x)) = chars.next() {
+                    if x == '\\' && backslash && c != '`' {
+                        chars.next();
+                    } else if x != close {
+                        text.push(x);
+                    } else if chars.peek().is_some_and(|&(_, n)| n == close) {
+                        chars.next();
+                        text.push(x);
+                    } else {
+                        break;
+                    }
+                }
+                // A double quoted text is a string in MySQL.
+                if c == '\'' || (c == '"' && d == Dialect::MySql) {
+                    mark = '\'';
+                } else {
+                    name = Some(Name { text, quoted: true });
+                    mark = '\0';
+                }
+            }
+            c if c.is_alphanumeric() || c == '_' || c == '#' || c == '@' => {
+                let mut text = c.to_string();
+                while let Some(&(_, x)) = chars.peek()
+                    && (x.is_alphanumeric() || matches!(x, '_' | '$' | '#'))
+                {
+                    text.push(x);
+                    chars.next();
+                }
+                name = Some(Name { text, quoted: false });
+                mark = '\0';
+            }
+            _ => {}
+        }
+        let end = chars.peek().map_or(sql.len(), |&(i, _)| i);
+        out.push(Token { name, mark, start, end });
+    }
+    out
+}
+
+/// `a.b.c` at `at`; the parts and the index after them.
+fn dotted(t: &[Token], mut at: usize) -> (Vec<Name>, usize) {
+    let mut parts = Vec::new();
+    while let Some(name) = t.get(at).and_then(|x| x.name.clone()) {
+        parts.push(name);
+        at += 1;
+        if t.get(at).is_some_and(|x| x.mark == '.') && t.get(at + 1).is_some_and(|x| x.name.is_some()) {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    (parts, at)
+}
+
+/// The one table a result can be written back to.
+#[derive(Debug, PartialEq)]
+pub struct Source {
+    /// The name as written: database, schema and table, or fewer.
+    pub table: Vec<Name>,
+    /// The columns selected by name; `None` for `*`.
+    pub columns: Option<Vec<Name>>,
+}
+
+/// The table behind a plain `SELECT` of one table, or why its rows cannot be edited.
+pub fn editable_source(d: Dialect, statement: &str) -> std::result::Result<Source, &'static str> {
+    const COMPUTED: &str = "it has expressions, aggregates or renamed columns";
+    let t = tokens(d, statement);
+    let word = |i: usize, w: &str| t.get(i).is_some_and(|x| x.keyword(w));
+    let mark = |i: usize| t.get(i).map_or('\0', |x| x.mark);
+    if !word(0, "SELECT") {
+        return Err("only a SELECT from one table can be edited");
+    }
+    let mut i = 1;
+    if word(i, "ALL") {
+        i += 1;
+    }
+    if word(i, "DISTINCT") {
+        return Err("DISTINCT merges rows");
+    }
+    if word(i, "TOP") {
+        i += if mark(i + 1) == '(' { 4 } else { 2 };
+    }
+    let mut columns = Some(Vec::new());
+    loop {
+        if mark(i) == '*' {
+            columns = None;
+            i += 1;
+        } else {
+            let (parts, next) = dotted(&t, i);
+            let Some(last) = parts.last().cloned() else { return Err(COMPUTED) };
+            i = next;
+            if mark(i) == '.' && mark(i + 1) == '*' {
+                columns = None;
+                i += 2;
+            } else {
+                // `col AS col` keeps the name; anything else does not.
+                if word(i, "AS") {
+                    let same = t.get(i + 1).and_then(|x| x.name.as_ref()).is_some_and(|n| n.text == last.text);
+                    if !same {
+                        return Err(COMPUTED);
+                    }
+                    i += 2;
+                }
+                if let Some(columns) = &mut columns {
+                    columns.push(last);
+                }
+            }
+        }
+        if mark(i) == ',' {
+            i += 1;
+        } else if word(i, "FROM") {
+            i += 1;
+            break;
+        } else {
+            return Err(COMPUTED);
+        }
+    }
+    if mark(i) == '(' {
+        return Err("it reads from a subquery");
+    }
+    let (table, mut i) = dotted(&t, i);
+    if table.is_empty() || table.len() > 3 {
+        return Err("it does not read from one table");
+    }
+    if mark(i) == '(' {
+        return Err("it reads from a function");
+    }
+    const CLAUSES: [&str; 6] = ["WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+    // An alias.
+    if word(i, "AS") {
+        i += 2;
+    } else if t.get(i).is_some_and(|x| x.name.is_some())
+        && !CLAUSES
+            .iter()
+            .chain(&["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "GROUP", "HAVING"])
+            .chain(&["UNION", "INTERSECT", "EXCEPT", "WINDOW", "WITH", "OUTER", "APPLY", "PIVOT"])
+            .any(|w| word(i, w))
+    {
+        i += 1;
+    }
+    let mut depth = 0;
+    let after_table = i;
+    for (at, token) in t.iter().enumerate().skip(i) {
+        match token.mark {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth > 0 => {}
+            ',' if at == after_table => return Err("it joins tables"),
+            ';' => break,
+            _ => {
+                if token.keyword("JOIN") || token.keyword("APPLY") {
+                    return Err("it joins tables");
+                }
+                if token.keyword("GROUP") && word(at + 1, "BY") || token.keyword("HAVING") {
+                    return Err("it groups rows");
+                }
+                if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| token.keyword(w)) {
+                    return Err("it combines several queries");
+                }
+                if at == after_table && !CLAUSES.iter().any(|w| token.keyword(w)) && !token.keyword("WITH") {
+                    return Err("it does not read from one plain table");
+                }
+            }
+        }
+    }
+    Ok(Source { table, columns })
+}
+
+/// `statement` with the database `old` renamed to `new` where it starts a table name, so that a
+/// query written for one database runs on another. Strings and comments are left alone.
+pub fn rename_database(d: Dialect, script: &str, old: &str, new: &str) -> String {
+    let t = tokens(d, script);
+    let mut out = String::new();
+    let mut copied = 0;
+    for (i, token) in t.iter().enumerate() {
+        let Some(name) = &token.name else { continue };
+        let first = i == 0 || t[i - 1].mark != '.';
+        let (parts, _) = dotted(&t, i);
+        // PostgreSQL and SQL Server write database.schema.table, MySQL database.table.
+        let needed = if d == Dialect::MySql { 2 } else { 3 };
+        let after_from = i > 0 && ["FROM", "JOIN", "INTO", "UPDATE", "TABLE"].iter().any(|w| t[i - 1].keyword(w));
+        // Unquoted, `name.column` of a table with the database's name must not change.
+        let named = after_from || (name.quoted && (d != Dialect::MySql || parts.len() >= 3));
+        if first && name.is(old) && parts.len() >= needed && named {
+            out.push_str(&script[copied..token.start]);
+            out.push_str(&d.quote(new));
+            copied = token.end;
+        }
+    }
+    out.push_str(&script[copied..]);
+    out
+}
+
 fn top_words(statement: &str) -> Vec<String> {
     let (mut words, mut word, mut depth) = (Vec::new(), String::new(), 0_i32);
     let mut chars = statement.chars().peekable();
@@ -274,6 +523,54 @@ fn top_words(statement: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_plain_table_can_be_edited() {
+        let ok = |d, s| editable_source(d, s).map(|s| s.table.iter().map(|n| n.text.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            ok(Dialect::Postgres, r#"SELECT * FROM "db"."public"."t" LIMIT 1000;"#).unwrap(),
+            ["db", "public", "t"]
+        );
+        assert_eq!(
+            ok(Dialect::MsSql, "SELECT TOP 10 [a], b FROM [dbo].[t] x WHERE a IN (SELECT 1 FROM u)").unwrap(),
+            ["dbo", "t"]
+        );
+        assert_eq!(ok(Dialect::MySql, "-- c\nselect x.* from t as x order by 1").unwrap(), ["t"]);
+        for bad in [
+            "SELECT count(*) FROM t",
+            "SELECT a AS b FROM t",
+            "SELECT a b FROM t",
+            "SELECT * FROM t JOIN u ON 1=1",
+            "SELECT * FROM t x LEFT JOIN u ON 1=1",
+            "SELECT * FROM t, u",
+            "SELECT * FROM t x, u",
+            "SELECT a FROM t GROUP BY a",
+            "SELECT DISTINCT a FROM t",
+            "SELECT * FROM t UNION SELECT * FROM u",
+            "SELECT * FROM (SELECT 1) s",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "SHOW TABLES",
+        ] {
+            assert!(editable_source(Dialect::Postgres, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_query_follows_the_chosen_database() {
+        let r = |d, s| rename_database(d, s, "a", "b");
+        assert_eq!(
+            r(Dialect::Postgres, r#"SELECT '"a"."s"."t"' FROM "a"."public"."t""#),
+            r#"SELECT '"a"."s"."t"' FROM "b"."public"."t""#
+        );
+        assert_eq!(
+            r(Dialect::MySql, "SELECT `a`.x FROM `a`.`t` JOIN a.u ON a.id = 1"),
+            "SELECT `a`.x FROM `b`.`t` JOIN `b`.u ON a.id = 1"
+        );
+        assert_eq!(
+            r(Dialect::MsSql, "SELECT * FROM [a].[dbo].[t] -- [a].[dbo].[t]"),
+            "SELECT * FROM [b].[dbo].[t] -- [a].[dbo].[t]"
+        );
+    }
 
     #[test]
     fn the_cursor_picks_its_statement() {

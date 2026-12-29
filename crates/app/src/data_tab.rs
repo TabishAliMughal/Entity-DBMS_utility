@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState};
@@ -13,9 +14,9 @@ use sqv_core::edit::{self, Cell, Statement};
 use sqv_core::transfer::plain;
 use sqv_core::{DataSet, DbError, Dialect, Row, Table, Value, sql};
 
-use crate::query::home;
+use crate::query::{Selected, home, read_rows};
 use crate::tool::{self, Ctx, ToolEvent, button, icon_button};
-use crate::{menus, tx};
+use crate::{icon, menus, tx};
 
 /// Width of the row-number column.
 const NUMBER: f32 = 56.;
@@ -29,7 +30,18 @@ enum Target {
     Insert(usize),
 }
 
+/// The query a result grid came from, instead of the pages of the table.
+pub struct Source {
+    pub sql: String,
+    /// The query tab's own session.
+    pub session: Arc<tx::Tx>,
+    pub limit: usize,
+}
+
 pub struct DataTab {
+    source: Option<Source>,
+    /// Lower case text the rows of a result must contain.
+    matching: String,
     ctx: Ctx,
     table: Table,
     filter: Entity<InputState>,
@@ -67,7 +79,7 @@ pub struct DataTab {
 impl EventEmitter<ToolEvent> for DataTab {}
 
 /// Columns that identify a row: the primary key, else a unique index over columns without NULL.
-fn key_columns(table: &Table) -> Vec<String> {
+pub fn key_columns(table: &Table) -> Vec<String> {
     if !table.primary_key.is_empty() {
         return table.primary_key.clone();
     }
@@ -82,6 +94,13 @@ fn key_columns(table: &Table) -> Vec<String> {
 
 impl DataTab {
     pub fn new(ctx: Ctx, table: Table, page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut tab = Self::build(ctx, table, page, window, cx);
+        tab.measure();
+        tab.load(cx);
+        tab
+    }
+
+    fn build(ctx: Ctx, table: Table, page: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = tool::input(window, cx, "WHERE condition, for example salary > 1000", "");
         let editor = tool::input(window, cx, "", "");
         let events = vec![
@@ -97,7 +116,9 @@ impl DataTab {
                 _ => {}
             }),
         ];
-        let mut tab = Self {
+        Self {
+            source: None,
+            matching: String::new(),
             names: table.columns.iter().map(|c| c.name.clone()).collect(),
             ctx,
             table,
@@ -124,10 +145,68 @@ impl DataTab {
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             _events: events,
-        };
+        }
+    }
+
+    /// The rows of a query's result, with `names` the table column behind each result column.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_result(
+        ctx: Ctx,
+        table: Table,
+        names: Vec<String>,
+        rows: Vec<Row>,
+        source: Source,
+        matching: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tab = Self::build(ctx, table, 0, window, cx);
+        (tab.names, tab.rows, tab.source) = (names, rows, Some(source));
+        tab.matching = matching.to_lowercase();
         tab.measure();
-        tab.load(cx);
         tab
+    }
+
+    pub fn filter_rows(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.matching = text.to_lowercase();
+        cx.notify();
+    }
+
+    /// Rows shown and rows loaded.
+    pub fn counts(&self) -> (usize, usize) {
+        let total = self.rows.len() - self.gone.len() + self.added.len();
+        (self.shown().len(), total)
+    }
+
+    /// What Export writes: the rows as they are on screen.
+    pub fn data(&self) -> crate::grid::Data {
+        let column = |name: &String| sqv_core::ResultColumn { name: name.clone(), data_type: String::new() };
+        let row = |r: usize| (0..self.names.len()).map(|c| self.cell(r, c).unwrap_or(Value::Null)).collect();
+        crate::grid::Data {
+            columns: self.names.iter().map(column).collect(),
+            rows: self.shown().into_iter().map(row).collect(),
+        }
+    }
+
+    /// The selected cell, for the details panel.
+    pub fn selection(&self) -> Option<Selected> {
+        let (row, column) = self.selected?;
+        let name = self.names.get(column)?;
+        let value = self.cell(row, column);
+        Some(Selected {
+            column: name.clone(),
+            data_type: self
+                .table
+                .columns
+                .iter()
+                .find(|c| c.name == *name)
+                .map_or_else(String::new, |c| c.data_type.clone()),
+            value: value.as_ref().and_then(plain),
+            bytes: match value {
+                Some(Value::Bytes(bytes)) => Some(Arc::new(bytes)),
+                _ => None,
+            },
+        })
     }
 
     /// Column widths that fit the names and the first rows.
@@ -145,7 +224,7 @@ impl DataTab {
             .collect();
     }
 
-    fn pending(&self) -> bool {
+    pub fn pending(&self) -> bool {
         !(self.edits.is_empty() && self.deleted.is_empty() && self.added.is_empty())
     }
 
@@ -166,7 +245,32 @@ impl DataTab {
         }
     }
 
+    /// Runs the query of a result grid again.
+    fn rerun(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = &self.source else { return };
+        let session = tx::current(&self.ctx.tx).unwrap_or_else(|| source.session.clone());
+        let work = read_rows(self.ctx.connection.clone(), session, source.sql.clone(), source.limit);
+        self.busy = true;
+        self.editing = None;
+        (self.message, self.failed) = (String::new(), false);
+        tool::run(cx, work, |this, result, _| {
+            this.busy = false;
+            match result {
+                Ok(rows) => {
+                    this.rows = rows;
+                    this.gone.clear();
+                    this.selected = None;
+                }
+                Err(e) => (this.message, this.failed) = (e.to_string(), true),
+            }
+        });
+        cx.notify();
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
+        if self.source.is_some() {
+            return self.rerun(cx);
+        }
         let dialect = self.ctx.dialect;
         let order = match self.sort {
             Some((column, descending)) => self
@@ -231,10 +335,22 @@ impl DataTab {
 
     /// Indexes of the rows shown: loaded ones still on the server, then new ones.
     fn shown(&self) -> Vec<usize> {
-        (0..self.rows.len())
-            .filter(|i| !self.gone.contains(i))
-            .chain(self.rows.len()..self.rows.len() + self.added.len())
-            .collect()
+        let matches = |i: &usize| {
+            self.matching.is_empty()
+                || self.rows[*i].iter().any(|v| plain(v).is_some_and(|s| s.to_lowercase().contains(&self.matching)))
+        };
+        let mut loaded: Vec<usize> = (0..self.rows.len()).filter(|i| !self.gone.contains(i) && matches(i)).collect();
+        // A table's pages are sorted by the server; a result is sorted here.
+        if self.source.is_some()
+            && let Some((column, descending)) = self.sort
+        {
+            loaded.sort_by(|&a, &b| {
+                let order = crate::grid::compare(self.rows[a].get(column), self.rows[b].get(column));
+                if descending { order.reverse() } else { order }
+            });
+        }
+        loaded.extend(self.rows.len()..self.rows.len() + self.added.len());
+        loaded
     }
 
     fn cell(&self, row: usize, column: usize) -> Cell {
@@ -945,25 +1061,27 @@ impl Render for DataTab {
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             );
         let second = tool::bar(cx)
-            .child(button("add", "Add row").disabled(!self.insertable()).on_click(cx.listener(
+            .child(icon_button("add", "plus", "Add row").disabled(!self.insertable()).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.begin_row(this.first_typed(), window, cx);
                 },
             )))
             .child(
-                button("delete", "Delete row")
+                icon_button("delete", "trash", "Delete row")
                     .disabled(!selected)
                     .on_click(cx.listener(|this, _, _, cx| this.delete_row(cx))),
             )
-            .child(button("null", "Set NULL").disabled(!selected).on_click(cx.listener(|this, _, _, cx| {
-                if let Some((row, column)) = this.selected {
-                    this.editing = None;
-                    this.set(row, column, Some(Value::Null), cx);
-                }
-            })))
+            .child(icon_button("null", "circle-slash", "Set NULL").disabled(!selected).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if let Some((row, column)) = this.selected {
+                        this.editing = None;
+                        this.set(row, column, Some(Value::Null), cx);
+                    }
+                },
+            )))
             .child(
                 // SQLite cannot set a column back to its default in an UPDATE.
-                button("default", "Set default")
+                icon_button("default", "rotate-ccw", "Set default")
                     .disabled(
                         !self
                             .selected
@@ -976,20 +1094,23 @@ impl Render for DataTab {
                         }
                     })),
             )
-            .child(button("paste", "Paste rows").on_click(cx.listener(|this, _, _, cx| this.paste(cx))))
             .child(
-                button("load-file", "Load file")
+                icon_button("paste", "clipboard-paste", "Paste rows")
+                    .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
+            )
+            .child(
+                icon_button("load-file", "upload", "Load file into the cell")
                     .disabled(!selected)
                     .on_click(cx.listener(|this, _, _, cx| this.load_file(cx))),
             )
             .child(
-                button("save-file", "Save value")
+                icon_button("save-file", "file-down", "Save the cell value to a file")
                     .disabled(!selected)
                     .on_click(cx.listener(|this, _, _, cx| this.save_file(cx))),
             )
             .child(div().flex_1())
-            .child(
-                button("begin", "Begin")
+            .children(self.source.is_none().then(|| {
+                icon_button("begin", "play", "Begin a transaction: saved changes wait until you commit")
                     .disabled(
                         !idle
                             || self.ctx.read_only
@@ -997,22 +1118,24 @@ impl Render for DataTab {
                             // Oracle starts one from the editor; the others have none.
                             || edit::begin(self.ctx.dialect).is_none(),
                     )
-                    .tooltip("Keep the saved changes back until you commit")
-                    .on_click(cx.listener(|this, _, _, cx| this.transaction(None, cx))),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.transaction(None, cx)))
+            }))
             .child(
-                button("apply", &format!("Save ({changes})"))
+                button("apply", &changes.to_string())
+                    .icon(icon("save"))
+                    .tooltip(format!("Save {changes} changes (Ctrl+S)"))
+                    .accessibility_label(format!("Save {changes} changes"))
                     .primary()
                     .disabled(!idle || !pending)
                     .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
             )
-            .child(button("sql", "Show SQL").disabled(!pending).on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_button("sql", "code", "Show SQL").disabled(!pending).on_click(cx.listener(|this, _, _, cx| {
                 let d = this.ctx.dialect;
                 let statements: Vec<String> = this.statements().iter().map(|(_, s)| s.script(d)).collect();
                 cx.emit(ToolEvent::Sql(tool::script(&statements)));
             })))
             .child(
-                button("discard", "Discard")
+                icon_button("discard", "undo-2", "Discard the changes")
                     .disabled(!idle || !pending)
                     .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
             );
@@ -1042,7 +1165,7 @@ impl Render for DataTab {
                     .cursor_pointer()
                     .child(format!("{name}{mark}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.pending() {
+                        if this.pending() && this.source.is_none() {
                             (this.message, this.failed) = ("Save or discard before sorting.".into(), true);
                             cx.notify();
                             return;
@@ -1053,7 +1176,10 @@ impl Render for DataTab {
                             _ => Some((i, false)),
                         };
                         this.offset = 0;
-                        this.load(cx);
+                        if this.source.is_none() {
+                            this.load(cx);
+                        }
+                        cx.notify();
                     }))
             }));
         let count = self.shown().len();
@@ -1069,7 +1195,8 @@ impl Render for DataTab {
         } else {
             self.message.clone()
         };
-        let banner = tx::current(&self.ctx.tx).is_some().then(|| {
+        // The query tab shows its own banner over a result.
+        let banner = (self.source.is_none() && tx::current(&self.ctx.tx).is_some()).then(|| {
             let this = cx.entity();
             let other = this.clone();
             tx::banner(
@@ -1088,7 +1215,7 @@ impl Render for DataTab {
                     cx.notify();
                 }
             }))
-            .child(first)
+            .children(self.source.is_none().then_some(first))
             .child(second)
             .children(banner)
             .children(keyless.then(|| {

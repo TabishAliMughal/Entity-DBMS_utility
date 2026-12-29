@@ -222,7 +222,7 @@ fn number(value: &Value) -> Option<f64> {
 }
 
 /// NULL first, numbers by value, everything else by text.
-fn compare(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+pub fn compare(a: Option<&Value>, b: Option<&Value>) -> Ordering {
     let (Some(a), Some(b)) = (a, b) else { return Ordering::Equal };
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,

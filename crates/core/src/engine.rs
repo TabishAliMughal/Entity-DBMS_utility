@@ -245,6 +245,18 @@ impl Dialect {
         }
     }
 
+    /// `database.schema.table` on PostgreSQL and SQL Server, when the database is known; else
+    /// `qualify`. MySQL calls its databases schemas, so there the schema already names it.
+    pub fn qualify_in(self, database: &str, schema: Option<&str>, name: &str) -> String {
+        let named = self.qualify(schema, name);
+        match self {
+            Dialect::Postgres | Dialect::MsSql if !database.is_empty() && schema.is_some() => {
+                format!("{}.{named}", self.quote(database))
+            }
+            _ => named,
+        }
+    }
+
     /// A string literal. MySQL, ClickHouse and Snowflake also treat backslash as an escape.
     pub fn literal(self, text: &str) -> String {
         let text = match self {
@@ -269,6 +281,8 @@ mod tests {
         assert_eq!(Dialect::MySql.literal("a\\'b"), "'a\\\\''b'");
         assert_eq!(Dialect::Postgres.literal("a\\'b"), "'a\\''b'");
         assert_eq!(Dialect::MsSql.qualify(Some("dbo"), "t"), "[dbo].[t]");
+        assert_eq!(Dialect::Postgres.qualify_in("d", Some("public"), "t"), "\"d\".\"public\".\"t\"");
+        assert_eq!(Dialect::MySql.qualify_in("d", Some("d"), "t"), "`d`.`t`");
     }
 
     #[test]

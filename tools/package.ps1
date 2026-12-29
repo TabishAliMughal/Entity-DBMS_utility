@@ -1,13 +1,14 @@
 # Builds the release exe, the portable zip and the installer for each architecture.
-# Usage: powershell -File tools/package.ps1 -Version 26.12.24 -OutDir F:\TrashCache\sqv\release
+# Usage: powershell -File tools/package.ps1 -OutDir F:\TrashCache\sqv\release
+# The version is the one in Cargo.toml, so that a file name never disagrees with the exe inside it.
 param(
-    [Parameter(Mandatory)][ValidatePattern('^\d\d\.\d\d\.\d\d$')][string]$Version,
     [Parameter(Mandatory)][string]$OutDir,
     [ValidateSet('x64', 'arm64')][string[]]$Arch = @('x64', 'arm64'),
     [string]$Iscc = $(if ($env:ISCC) { $env:ISCC } else { 'ISCC.exe' })
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$Version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(\d\d\.\d\d\.\d\d)"').Matches[0].Groups[1].Value
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 # Full path: ISCC resolves a relative OutDir against the script's folder, not this one.
 $OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
