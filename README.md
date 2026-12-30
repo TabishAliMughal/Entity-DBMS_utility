@@ -24,4 +24,3 @@ Test servers (Docker), sample data and DDL checks are described in [Local setup]
 - [PRD](docs/PRD.md): scope, features, Workbench parity table, UI spec, acceptance criteria
 - [Architecture](docs/ARCHITECTURE.md): stack, workspace layout, driver trait, testing, packaging
 - [Local setup](docs/LOCAL_SETUP.md): running the old Workbench against the local servers, dev prerequisites
-- Build tasks: [TaskList.md](TaskList.md)
