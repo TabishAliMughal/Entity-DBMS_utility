@@ -2,7 +2,7 @@
 
 A fast, native, all-in-one database viewer and designer for Windows, written in Rust. It reproduces the feature set of MySQL Workbench for every major SQL engine (MySQL, MariaDB, PostgreSQL, SQL Server, SQLite, Oracle, CockroachDB, ClickHouse, DuckDB, Snowflake and wire-compatible services; NoSQL excluded), with a modern UI modelled on the Rusty Files file manager (screenshots in `docs/ui-reference/`) and live diagrams and usage charts.
 
-Status: early development. The drivers, the connection layer (TLS, SSH tunnel, stored credentials) and import/export/dump work, and the app can connect, browse, run SQL, edit data, design tables, draw diagrams, chart usage and administer servers (see [Using the app](docs/app.md)). Pre-release builds (x64, unsigned; they need the Microsoft Visual C++ 2015-2022 Redistributable) are on the repository's Releases page. Snowflake, Redshift, Azure SQL, Turso and D1 are labelled "untested": they were never run against the real services. Oracle needs the free Oracle Instant Client; ODBC needs the database's own ODBC driver.
+Status: early development. The drivers, the connection layer (TLS, SSH tunnel, stored credentials) and import/export/dump work, and the app can connect, browse, run SQL, edit data, design tables, draw diagrams, chart usage and administer servers (see [Using the app](docs/app.md)). Builds (x64 and ARM64, unsigned; they need the Microsoft Visual C++ 2015-2022 Redistributable) are on the repository's Releases page. Snowflake, Redshift, Azure SQL, Turso and D1 are labelled "untested": they were never run against the real services. Oracle needs the free Oracle Instant Client; ODBC needs the database's own ODBC driver.
 
 Licence: MIT.
 
